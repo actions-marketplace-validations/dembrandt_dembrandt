@@ -12,7 +12,7 @@ Extract a live URL, compare it against a baseline, fail the job when the design 
 The official action wraps extract → compare → gate into one step: it installs a matching Chromium, runs a pinned CLI version, fails the job on drift, and renders the drifted tokens as inline annotations on the PR. This is the supported path; the sections below are for runners it does not cover.
 
 ```yaml
-- uses: dembrandt/dembrandt@v0.39.2
+- uses: dembrandt/dembrandt@v0.49.0
   with:
     url: https://preview.example.com
     baseline: .dembrandt/baseline.json
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dembrandt/dembrandt@v0.39.2
+      - uses: dembrandt/dembrandt@v0.49.0
         with:
           url: ${{ github.event.deployment_status.environment_url }}
           baseline: .dembrandt/baseline.json
@@ -107,7 +107,7 @@ dembrandt https://test.example.com /search /orders \
   --max-off-token 10 --tokens-report docs/drift/rendered.md --no-sandbox
 ```
 
-Every rendered colour is matched to the nearest token by ΔE2000 (2.3 or less counts as the token); radii and font sizes match on the pixel value. The report lists each off-token value with its count, the nearest token and the distance. More off-token values than `--max-off-token` exits 1, an unreadable token file exits 2. The same `tokenConformance` object is attached to the JSON, one per run, so a pipeline can append runs and draw a trend.
+Every rendered colour is matched to the nearest token by ΔE2000 (2.3 or less counts as the token); radii and font sizes match on the pixel value, and a pill radius (999px or more) matches any radius token that is itself 999px or more, or whose name ends in `full` or `pill`. The report lists each off-token value with its count. It names the nearest token only when that is a plausible replacement: within ΔE2000 15 for a colour, within 2px or 20 % for a radius or font size. More off-token values than `--max-off-token` exits 1, an unreadable token file exits 2. The same `tokenConformance` object is attached to the JSON, one per run, so a pipeline can append runs and draw a trend.
 
 ### Azure Pipelines
 
@@ -133,7 +133,7 @@ A pipeline can branch on the exit code; "design drifted" and "extraction broke" 
 |---|---|
 | `0` | Success, or stable (no drift) under `--compare` |
 | `1` | Drift detected (`--compare`) |
-| `2` | Extraction failure (`EXTRACTION_FAILED`, `BROWSER_UNAVAILABLE`) |
+| `2` | Extraction failure (`EXTRACTION_FAILED`, `BROWSER_UNAVAILABLE`), a host that does not resolve (`HOST_NOT_FOUND`), or a site that answered with a block page the tool recognises (`PAGE_BLOCKED`). A blocked page inside a crawl is left out and the run still succeeds: compare `meta.crawl.pagesFound` with `pagesRequested` |
 | `3` | Cloud sync failed under `--key`; the extraction itself succeeded |
 | `4` | Skipped: robots.txt refused the target, under `DEMBRANDT_ENFORCE_ROBOTS=1` |
 | `67` | Navigation/connection timeout (`NAVIGATION_TIMEOUT`), retryable, try `--slow` |
@@ -166,3 +166,11 @@ The group that applies is the one matching the User-Agent actually sent. A run t
 **Rate limiting is not a sync failure.** Exceeding the account quota (20/hour, 200/day, 500/week) still warns and exits `0`, because hitting a quota is the system working as designed rather than a fault to fix, and a snapshot job should not turn a deploy pipeline red for it. A rejected key, an oversized payload or an unreachable API are the opposite: they need someone to act, and nobody acts on what nobody sees.
 
 Drift (`1`) takes precedence when both apply, since drift is the more actionable signal and the sync failure is printed regardless.
+
+## Intranet pages: `DEMBRANDT_ALLOW_PRIVATE_FETCH=1`
+
+Logo, favicon, PDF logo and sitemap files are fetched from Node, outside the browser. A public page may only send those fetches to public addresses, so it cannot point them at your machine or your network. A page on a local IP, `localhost` or a `.localhost` name may name private hosts. A page reached by any other name counts as public, whatever it resolves to: a DNS answer can be changed by whoever owns the name, and a proxy hides where the page came from.
+
+For an intranet or staging site reached by name, set `DEMBRANDT_ALLOW_PRIVATE_FETCH=1` for that run; for the MCP server, in the client's `env` block. Without it the extraction still completes, but it may lose inlined logo bytes and the sitemap.
+
+This covers those files only. The CLI opens the address you give it, private or not, and the page in its browser can make its own requests. To extract addresses you did not choose yourself, use the MCP server, which checks every connection of the browser it starts. Neither checks a browser given with `BROWSER_CDP_ENDPOINT`.

@@ -1,3 +1,5 @@
+import { fetchFromPage } from "./public-fetch.js";
+
 /** The name a site addresses us by. Only applies when we send it (see `agent`). */
 export const ROBOTS_AGENT = "Dembrandt";
 
@@ -29,7 +31,7 @@ export type RobotsRules =
  */
 export async function fetchRobotsRules(
   targetUrl: string,
-  { timeoutMs = 5000, agent = "*" }: { timeoutMs?: number; agent?: string } = {},
+  { timeoutMs = 5000, agent = "*", fetchDeps }: { timeoutMs?: number; agent?: string; fetchDeps?: Parameters<typeof fetchFromPage>[3] } = {},
 ): Promise<RobotsRules> {
   const u = new URL(targetUrl);
   const robotsUrl = `${u.protocol}//${u.host}/robots.txt`;
@@ -39,10 +41,10 @@ export async function fetchRobotsRules(
 
   let body: string;
   try {
-    const res = await fetch(robotsUrl, {
+    const res = await fetchFromPage(robotsUrl, targetUrl, {
       signal: controller.signal,
       headers: { "User-Agent": ROBOTS_AGENT },
-    });
+    }, fetchDeps);
     if (ABSENT_STATUSES.has(res.status)) return { status: "absent" };
     if (!res.ok) return { status: "unavailable" };
     body = await res.text();
@@ -100,6 +102,10 @@ export function checkAgainstRules(targetUrl: string, rules: RobotsRules): Robots
     return { status: rules.status, robotsUrl: `${u.protocol}//${u.host}/robots.txt` };
   }
   return { status: "ok", robotsUrl: rules.robotsUrl, ...evaluatePath(rules.rules, u.pathname || "/") };
+}
+
+export function withScheme(url: string): string {
+  return /^[a-z][a-z\d+.-]*:\/\//i.test(url) ? url : `https://${url}`;
 }
 
 export async function checkRobotsTxt(
@@ -186,10 +192,8 @@ function looksLikeHtml(body: string): boolean {
 
 function matchGroup(groups: RobotsGroup[], agent: string): RobotsRule[] | null {
   const wanted = agent.toLowerCase();
-  for (const g of groups) {
-    if (g.agents.includes(wanted)) return g.rules;
-  }
-  return null;
+  const matching = groups.filter((g) => g.agents.includes(wanted));
+  return matching.length ? matching.flatMap((g) => g.rules) : null;
 }
 
 function evaluate(rules: RobotsRule[], path: string): { allowed: boolean; rule: string | null } {
@@ -201,7 +205,7 @@ function evaluate(rules: RobotsRule[], path: string): { allowed: boolean; rule: 
   for (const r of rules) {
     if (!r.value) continue;
     if (!pathMatches(path, r.value)) continue;
-    if (r.value.length > best.length) best = { ...r, length: r.value.length };
+    if (r.value.length > best.length || (r.value.length === best.length && r.type === "allow")) best = { ...r, length: r.value.length };
   }
   if (best.type === "disallow") return { allowed: false, rule: best.value };
   return { allowed: true, rule: best.value || null };

@@ -2,11 +2,9 @@
  * HTML report formatter — a single self-contained HTML file (inline CSS, no
  * external fetches) that renders an extraction and, optionally, a drift diff.
  *
- * This is the pre-platform bridge (DEM-94): a CI artifact you can open offline
- * and attach to a PR, before the hosted dashboard exists. It is a *view* over
- * the same deterministic data the platform will later diff server-side — it
- * renders structured tokens and single-render contrast only, never re-derives
- * drift from rendered CSS. Mode B reuses the canonical `computeDrift` engine.
+ * A CI artifact you can open offline and attach to a PR. It renders
+ * structured tokens and single-render contrast only, never re-derives drift
+ * from rendered CSS. Mode B reuses the canonical `computeDrift` engine.
  *
  * The summary header is Lighthouse-style: big score gauges, each backed by a
  * concrete finding (lib/findings.ts) so no number is a vanity metric. The file
@@ -21,13 +19,15 @@ import type {
   BadgeStyle,
   InputStyle,
   LinkStyle,
+  MeasuredStates,
   WcagPair,
   CssState,
 } from "../types.js";
 import type { DriftReport, DriftChange } from "../drift.js";
 import { computeFindings } from "../findings.js";
-import { gradeWcagPair, passesAA, toHexColor } from "../colors.js";
+import { gradeWcagPair, passesAA, relativeLuminance, toHexColor } from "../colors.js";
 import type { FindingsReport, Finding } from "../findings.js";
+import { renderableHeight } from "../extractors/control-box.js";
 
 export interface HtmlReportOptions {
   /** When present, render a drift banner + changes at the top of the report. */
@@ -59,7 +59,7 @@ function safeCss(value: unknown): string {
   const v = String(value ?? "").trim();
   if (!v) return "";
   // hex, rgb/rgba, hsl/hsla, named-ish words, numbers+units, commas, %, spaces, parens, dots, slashes (for line-height font shorthand)
-  if (/^[#0-9a-zA-Z().,%\s/\-+]+$/.test(v) && !/[<>{};]/.test(v)) return v;
+  if (/^[#0-9a-zA-Z().,%\s/\-+]+$/.test(v) && !/[<>{};]|url\(/i.test(v)) return v;
   return "";
 }
 
@@ -88,13 +88,13 @@ function isSafeImgSrc(u?: string | null): boolean {
  * no embedded JSON: stays small at scale. Typography is generic/system on
  * purpose (no Red Hat Display / web fonts — keeps the file light); the fluid
  * type scale, brand surfaces, #38BDF8 accent and tight Linear radii still mirror
- * the App's design system (dembrandt-next/app/globals.css). color-scheme is
+ * the brand tokens. color-scheme is
  * pinned per theme so a browser's own dark mode can't repaint it. Type steps
  * stay >=14px (the App's 2xs/xs at 11-13px are dropped for the no-sub-14px rule).
  */
 const STYLE = `
-:root{color-scheme:dark;--bg:#000;--surface:#0D0D0D;--elevated:#1A1A1A;--line:#242424;--ink:#fff;--muted:#8A8F98;--tertiary:#5E6772;--accent:#38BDF8;--accent-hover:#7dd3fc;--good:#4ade80;--avg:#fbbf24;--bad:#ef4444;--swring:rgba(255,255,255,.12);--sans:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace;--t-sm:clamp(0.875rem,0.85rem + 0.15vw,0.938rem);--t-base:clamp(1rem,0.975rem + 0.125vw,1.063rem);--t-md:clamp(1.125rem,1.075rem + 0.25vw,1.25rem);--t-lg:clamp(1.25rem,1.175rem + 0.375vw,1.5rem);--t-xl:clamp(1.5rem,1.375rem + 0.625vw,1.875rem);--t-2xl:clamp(1.875rem,1.675rem + 1vw,2.5rem)}
-:root:has(#theme:checked){color-scheme:light;--bg:#F5F5F7;--surface:#ffffff;--elevated:#ECECEF;--line:#D8D8DE;--ink:#111827;--muted:#5E6772;--tertiary:#8A8F98;--accent:#0C6AE0;--accent-hover:#0a55b5;--good:#0a8c4a;--avg:#b36b00;--bad:#c0392b;--swring:rgba(0,0,0,.12)}
+:root{color-scheme:dark;--bg:#06090F;--surface:#0C1016;--line:#202733;--ink:#fff;--muted:#8294A1;--accent:#38BDF8;--accent-hover:#7dd3fc;--good:#4ade80;--avg:#fbbf24;--bad:#ef4444;--swring:rgba(255,255,255,.12);--sans:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace;--t-sm:clamp(0.875rem,0.85rem + 0.15vw,0.938rem);--t-base:clamp(1rem,0.975rem + 0.125vw,1.063rem);--t-md:clamp(1.125rem,1.075rem + 0.25vw,1.25rem);--t-lg:clamp(1.25rem,1.175rem + 0.375vw,1.5rem);--t-xl:clamp(1.5rem,1.375rem + 0.625vw,1.875rem);--t-2xl:clamp(1.875rem,1.675rem + 1vw,2.5rem)}
+:root:has(#theme:checked){color-scheme:light;--bg:#F5F5F7;--surface:#ffffff;--line:#D8D8DE;--ink:#111827;--muted:#5E6772;--accent:#0C6AE0;--accent-hover:#0a55b5;--good:#077039;--avg:#8a5200;--bad:#a93226;--swring:rgba(0,0,0,.12)}
 *{box-sizing:border-box}
 html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:var(--t-base);line-height:1.55;-webkit-font-smoothing:antialiased}
@@ -546,6 +546,24 @@ function shadowsSection(result: BrandingResult): string {
   return section("Shadows", `<div class="shadowpanel">${boxes}</div><div style="margin-top:12px;display:grid;gap:4px">${list}</div>`, undefined, all);
 }
 
+const boxHeight = (box?: unknown): string => {
+  const h = renderableHeight(box);
+  return h === null ? "" : `${h}px`;
+};
+
+const STATE_LABELS: Record<string, string> = { backgroundColor: 'background', backgroundImage: 'fill', boxShadow: 'shadow', textDecoration: 'decoration' };
+
+/** One line per measured state, with what it changes. */
+function stateLines(states: MeasuredStates | undefined, rest: CssState = {}): string[] {
+  return (['hover', 'focus', 'active'] as const).flatMap((name) => {
+    const changes = Object.entries(states?.[name] ?? {}).filter(([key, value]) => value && value !== rest[key]);
+    return changes.length ? [`${name} ${changes.map(([key, value]) => (key === 'color' ? value : `${STATE_LABELS[key] ?? key} ${value}`)).join(', ')}`] : [];
+  });
+}
+const stateNote = (states: MeasuredStates | undefined, rest?: CssState) =>
+  stateLines(states, rest).map((line) => ` <span class="sub">${esc(line)}</span>`).join("");
+const withStates = (line: string, states: MeasuredStates | undefined, rest?: CssState) => [line, ...stateLines(states, rest)].join("; ");
+
 function buttonsSection(result: BrandingResult): string {
   const buttons = result.components?.buttons ?? [];
   if (!buttons.length) return "";
@@ -555,22 +573,24 @@ function buttonsSection(result: BrandingResult): string {
       const st: CssState = b.states?.default ?? {};
       const style = [
         st.backgroundColor ? `background:${safeCss(st.backgroundColor)}` : "",
+        st.backgroundImage ? `background-image:${safeCss(st.backgroundImage)}` : "",
         st.color ? `color:${safeCss(st.color)}` : "",
         st.borderRadius ? `border-radius:${safeCss(st.borderRadius)}` : "",
         st.padding ? `padding:${safeCss(st.padding)}` : "padding:8px 14px",
         st.border ? `border:${safeCss(st.border)}` : "",
         b.fontWeight ? `font-weight:${safeCss(b.fontWeight)}` : "",
         b.fontSize ? `font-size:${safeCss(b.fontSize)}` : "",
+        boxHeight(b.box) && `box-sizing:border-box;height:${boxHeight(b.box)}`,
       ]
         .filter(Boolean)
         .join(";");
-      return `<button class="previewbtn" style="${esc(style)}">${esc(b.text || "Button")}</button>`;
+      return `<button class="previewbtn" style="${esc(style)}">${esc(b.text || "Button")}</button>${b.disabled ? ' <span class="sub">disabled</span>' : stateNote(b.states, st)}`;
     })
     .join(" ");
   const all = buttons
     .map((b: ButtonStyle) => {
       const st = b.states?.default ?? {};
-      return `${b.text || "Button"}: ${[st.backgroundColor, st.color, st.borderRadius].filter(Boolean).join(" / ")}`;
+      return withStates(`${b.text || "Button"}: ${[st.backgroundColor, st.color, st.borderRadius, boxHeight(b.box)].filter(Boolean).join(" / ")}`, b.states, st);
     })
     .join("\n");
   return section("Buttons", `<div class="row">${previews}</div>`, undefined, all);
@@ -586,21 +606,22 @@ function inputsSection(result: BrandingResult): string {
       const st = i.states?.default ?? {};
       const style = [
         st.backgroundColor ? `background:${safeCss(st.backgroundColor)}` : "",
+        st.backgroundImage ? `background-image:${safeCss(st.backgroundImage)}` : "",
         st.color ? `color:${safeCss(st.color)}` : "",
         st.borderRadius ? `border-radius:${safeCss(st.borderRadius)}` : "",
         st.padding ? `padding:${safeCss(st.padding)}` : "padding:8px 12px",
         st.border ? `border:${safeCss(st.border)}` : "border:1px solid var(--line)",
+        boxHeight(i.box) && `box-sizing:border-box;height:${boxHeight(i.box)}`,
       ]
         .filter(Boolean)
         .join(";");
-      return `<input class="previewbtn" style="${esc(style)}" placeholder="${esc(i.specificType || i.type || "text")}" readonly>`;
+      return `<input class="previewbtn" style="${esc(style)}" placeholder="${esc(i.specificType || i.type || "text")}" readonly>${i.disabled ? ' <span class="sub">disabled</span>' : stateNote(i.states, st)}`;
     })
     .join(" ");
-  const all = list.map((i) => [i.specificType || i.type, i.states?.default?.border, i.states?.default?.borderRadius].filter(Boolean).join(" / ")).join("\n");
+  const all = list.map((i) => withStates([(i.types ?? []).join(', ') || i.specificType || i.type, i.states?.default?.border, i.states?.default?.borderRadius, boxHeight(i.box)].filter(Boolean).join(" / "), i.states, i.states?.default)).join("\n");
   return section("Inputs", `<div class="row">${previews}</div>`, undefined, all);
 }
 
-/** Hover colour is shown only when it differs, so a real state change stands out. */
 function linksSection(result: BrandingResult): string {
   const links = result.components?.links ?? [];
   if (!links.length) return "";
@@ -608,15 +629,13 @@ function linksSection(result: BrandingResult): string {
     .slice(0, 12)
     .map((l: LinkStyle) => {
       const d = l.states?.default ?? {};
-      const h = l.states?.hover;
       const style = [d.color ? `color:${safeCss(d.color)}` : "", d.textDecoration ? `text-decoration:${safeCss(d.textDecoration)}` : "", l.fontWeight ? `font-weight:${safeCss(l.fontWeight)}` : ""]
         .filter(Boolean)
         .join(";");
-      const hoverNote = h?.color && h.color !== d.color ? ` <span class="sub">hover ${esc(h.color)}</span>` : "";
-      return `<span class="badgepv"><a href="#" style="${esc(style)}" onclick="return false">Link</a>${hoverNote}</span>`;
+      return `<span class="badgepv"><a href="#" style="${esc(style)}" onclick="return false">Link</a>${stateNote(l.states, d)}</span>`;
     })
     .join(" ");
-  const all = links.map((l) => [l.states?.default?.color, l.states?.hover?.color].filter(Boolean).join(" -> ")).join("\n");
+  const all = links.map((l) => withStates(l.states?.default?.color ?? "", l.states, l.states?.default)).join("\n");
   return section("Links", `<div class="row">${chips}</div>`, undefined, all);
 }
 
@@ -634,11 +653,35 @@ function badgesSection(result: BrandingResult): string {
       ]
         .filter(Boolean)
         .join(";");
-      return `<span class="badgepv" style="${esc(style)}">${esc(bd.styleType || "badge")}</span>`;
+      return `<span class="badgepv" style="${esc(style)}">${esc(bd.styleType || "badge")}</span>${stateNote(bd.states)}`;
     })
     .join(" ");
-  const all = list.map((bd: BadgeStyle) => [bd.styleType, bd.backgroundColor, bd.color].filter(Boolean).join(" / ")).join("\n");
+  const all = list.map((bd: BadgeStyle) => withStates([bd.styleType, bd.backgroundColor, bd.color].filter(Boolean).join(" / "), bd.states)).join("\n");
   return section("Badges", `<div class="row">${chips}</div>`, undefined, all);
+}
+
+function regionsSection(result: BrandingResult): string {
+  const { navigation = [], cards = [], sections = [], tabs = [], accordions = [], iconButtons = [] } = result.components ?? {};
+  const control = (name: string, c: { box: { width: number; height: number }; states: { default: CssState } & MeasuredStates }) =>
+    ({ name, size: c.box, fill: c.states.default.backgroundColor ?? null, text: c.states.default.color, radius: c.states.default.borderRadius ?? '', states: c.states as MeasuredStates | undefined });
+  const ink = (fill: string | null) => relativeLuminance(toHexColor(fill) ?? '#ffffff') > 0.18 ? '#000' : '#fff';
+  const rows = [
+    ...navigation.flatMap((n) => [
+      { name: n.region as string, size: n.box, fill: n.backgroundColor, text: n.states.default.color, radius: '', states: n.states as MeasuredStates | undefined },
+      ...(n.rows ?? []).map((row, i) => ({ name: `${n.region} row ${i + 1}`, size: { width: n.box.width, height: row.height }, fill: row.backgroundColor, text: ink(row.backgroundColor), radius: '', states: undefined })),
+    ]),
+    ...cards.map((c) => ({ name: `card ×${c.count}`, size: c.box, fill: c.states.default.backgroundColor, text: c.title?.color, radius: c.states.default.borderRadius, states: c.states })),
+    ...sections.slice(0, 12).map((s) => ({ name: s.hero ? 'hero' : 'section', size: s.box, fill: s.backgroundColor, text: ink(s.backgroundColor), radius: '', states: undefined })),
+    ...tabs.map((t) => control(`tab ×${t.tabs}`, t)),
+    ...accordions.map((a) => control(`accordion ×${a.count}`, a)),
+    ...iconButtons.map((b) => control(`icon button ×${b.count}`, b)),
+  ];
+  if (!rows.length) return "";
+  const chips = rows.map(({ name, size, fill, text, radius, states }) => {
+    const style = [fill ? `background:${safeCss(fill)}` : "", text ? `color:${safeCss(text)}` : "", radius ? `border-radius:${safeCss(radius)}` : ""].filter(Boolean).join(";");
+    return `<span class="badgepv" style="${esc(style)}">${esc(name)} ${esc(size.width)}×${esc(size.height)}</span>${stateNote(states)}`;
+  }).join(" ");
+  return section("Navigation, sections and cards", `<div class="row">${chips}</div>`);
 }
 
 function wcagSection(result: BrandingResult): string {
@@ -803,6 +846,7 @@ export function generateHtmlReport(result: BrandingResult, options: HtmlReportOp
     inputsSection(result),
     linksSection(result),
     badgesSection(result),
+    regionsSection(result),
     wcagSection(result),
     metaSection(result),
   ].join("\n");

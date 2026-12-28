@@ -107,3 +107,34 @@ test('a swatch labelled by the hex next to it is a sample, not a sibling strip',
   }
   assert.ok(palette.includes(BRAND), 'the real brand colour survives');
 });
+
+const wrapped = (fills: string[]) => fills.map((fill) => `<div><div style="background:${fill};width:300px;height:60px">Name</div></div>`).join('');
+const manyFills = (n: number) => Array.from({ length: n }, (_, i) => `#${(0x30 + i * 9).toString(16)}20a0`);
+
+test('a chart of wrapped colour boxes does not enter the palette', async () => {
+  const fills = manyFills(12);
+  const palette = await paletteOf(page_(hero() + wrapped([...fills, ...fills, ...fills])));
+  assert.deepEqual(palette.filter((hex) => fills.includes(hex)), []);
+});
+
+test('boxes of one size in a few fills are the design, not a chart', async () => {
+  const fills = ['#a02060', '#20a060', '#6020a0'];
+  const palette = await paletteOf(page_(hero() + wrapped([...fills, ...fills, ...fills, ...fills])));
+  assert.deepEqual(fills.filter((hex) => !palette.includes(hex)), []);
+});
+
+const cards = (fills: string[], tag = 'div', style = '') => fills.map((fill) => `<div><${tag} style="display:block;background:${fill};width:300px;height:60px;${style}">Name</${tag}></div>`).join('');
+for (const [what, html] of [
+  ['a brand on every second card of a grid', cards(manyFills(12).flatMap((fill) => ['#d4145a', fill]))],
+  ['a brand button the size of many category buttons', cards(['#d4145a', '#d4145a', '#d4145a', ...manyFills(12)], 'button')],
+  ['a brand on buttons made of a plain box', cards(['#d4145a', '#d4145a', ...manyFills(12)]).replaceAll('<div><div', '<div><div class="btn"')],
+  ['names in the brand colour on pale cards', cards(manyFills(12), 'div', 'color:#d4145a;border:1px solid #d4145a').replaceAll('<div><div', '<div class="card"><div class="card-name"')],
+]) test(`a colour chart does not swallow ${what}`, async () => {
+  assert.ok((await paletteOf(page_(html + '<p>Plain copy.</p>'.repeat(60)))).includes('#d4145a'));
+});
+
+test('a colour chart is still told on a page whose body has a button class', async () => {
+  const apart = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#008080', '#9a6324', '#800000'];
+  const html = page_(cards([...apart, ...apart, ...apart])).replace('<body', '<body class="button docs has-btn-primary"');
+  assert.deepEqual((await paletteOf(html)).filter((hex) => hex !== '#ffffff'), []);
+});

@@ -1,21 +1,32 @@
+import { findControls, pointerAway, sampleInteractive, transitionsSettled } from './interactive-sample.js';
+
 export async function extractBreakpoints(page) {
   return await page.evaluate(() => {
-    const breakpoints = new Set<number>();
+    const breakpoints = new Map<number, number>();
 
-    for (const sheet of document.styleSheets) {
-      try {
-        for (const rule of (sheet.cssRules || []) as any) {
-          if (rule.media) {
-            const match = rule.media.mediaText.match(/(\d+)px/g);
-            if (match) match.forEach((m) => breakpoints.add(parseInt(m)));
-          }
+    const addWidths = (mediaText: string) => {
+      const widths = new Set<number>();
+      for (const feature of mediaText.replace(/calc\(\s*([\d.]+(?:px|r?em))\s*\)/g, '$1').match(/\([^()]*\bwidth\b[^()]*\)/g) ?? []) {
+        for (const [, size, unit] of feature.matchAll(/([\d.]+)(px|r?em)\b/g)) {
+          const px = Math.round(parseFloat(size) * (unit === 'px' ? 1 : 16));
+          if (px > 0) widths.add(px);
         }
-      } catch (e) {}
-    }
+      }
+      for (const px of widths) breakpoints.set(px, (breakpoints.get(px) ?? 0) + 1);
+    };
+    const walk = (sheet: any) => {
+      try {
+        for (const rule of sheet.cssRules ?? []) {
+          if (rule.media) addWidths(rule.media.mediaText);
+          walk(rule.styleSheet ?? rule);
+        }
+      } catch {}
+    };
+    for (const sheet of document.styleSheets) walk(sheet);
 
     return Array.from(breakpoints)
-      .sort((a, b) => a - b)
-      .map((px) => ({ px: px + "px" }));
+      .sort(([a], [b]) => a - b)
+      .map(([px, count]) => ({ px: px + "px", count }));
   });
 }
 
@@ -170,7 +181,7 @@ export async function extractMotionStatic(page) {
       if (animName && animName !== 'none') {
         for (const name of animName.split(',').map(v => v.trim())) {
           if (name === 'none') continue;
-          const e = globalAnimations.get(name) || { name, duration: s.animationDuration?.split(',')[0]?.trim(), easing: s.animationTimingFunction?.split(',')[0]?.trim(), count: 0, contexts: new Set() };
+          const e = globalAnimations.get(name) || { name, duration: s.animationDuration?.split(',')[0]?.trim(), easing: s.animationTimingFunction?.split(/,(?![^(]*\))/)[0]?.trim(), count: 0, contexts: new Set() };
           e.count++; e.contexts.add(ctx);
           globalAnimations.set(name, e);
         }
@@ -204,8 +215,7 @@ export async function extractMotion(page, staticSnapshot = null) {
   // Phase 2: hover interaction deltas on a sample of interactive elements
   const interactiveDeltas = [];
   try {
-    const els = await page.$$('button, a, [role="button"]');
-    const sampled = els.slice(0, 12);
+    const sampled = await sampleInteractive(await findControls(page, 'button, a, [role="button"]'), { limit: 12, scroll: false });
     for (const el of sampled) {
       try {
         const visible = await el.evaluate(e => {
@@ -215,13 +225,15 @@ export async function extractMotion(page, staticSnapshot = null) {
         });
         if (!visible) continue;
 
+        await pointerAway(page, el);
         const before: any = await el.evaluate(e => {
           const s = getComputedStyle(e);
-          return { transform: s.transform, opacity: s.opacity, bg: s.backgroundColor, color: s.color, tag: e.tagName.toLowerCase(), text: (e.textContent || '').trim().slice(0, 30) };
+          return { transform: s.transform, opacity: s.opacity, bg: s.backgroundColor, color: s.color, tag: e.tagName.toLowerCase(), text: (e.textContent || '').replace(/[^\x20-\x7E]/g, '').trim().slice(0, 30) };
         });
 
         await el.hover({ timeout: 800 }).catch(() => {});
         await page.waitForTimeout(120);
+        await transitionsSettled(el);
 
         const after: any = await el.evaluate(e => {
           const s = getComputedStyle(e);

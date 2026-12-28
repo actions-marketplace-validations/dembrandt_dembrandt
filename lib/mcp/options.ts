@@ -21,9 +21,15 @@ export interface ExtractionRequest {
   header?: string;
   userAgent?: string;
   noSandbox?: boolean;
+  dom?: boolean;
   pages?: number;
   paths?: string[];
   sitemap?: boolean;
+}
+
+export function cookieFilePolicyError(req: ExtractionRequest, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (!req.cookieFile || env.DEMBRANDT_MCP_ALLOW_COOKIE_FILE === '1') return null;
+  return 'cookieFile reads a file on this machine, so the MCP server accepts it only when its config sets DEMBRANDT_MCP_ALLOW_COOKIE_FILE=1. Pass the session as cookie instead, or ask the operator to set it.';
 }
 
 /** Extra pages a bare `sitemap: true` takes when no budget is given, matching the CLI. */
@@ -54,7 +60,12 @@ export function extractOptions(req: ExtractionRequest, version: string) {
     ...(req.basicAuth ? { basicAuth: req.basicAuth } : {}),
     ...(req.header ? { header: req.header } : {}),
     ...(req.userAgent ? { userAgent: req.userAgent } : {}),
+    ...(req.dom ? { dom: true } : {}),
   };
+}
+
+export function crawledPageOptions(req: ExtractionRequest, version: string, authUrl: string) {
+  return { ...extractOptions({ ...req, dom: false }, version), authUrl };
 }
 
 /** How many pages beyond the first the request asks for. 0 means a single page. */

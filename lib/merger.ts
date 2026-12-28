@@ -10,7 +10,8 @@
 import { randomUUID } from 'node:crypto';
 import { coverageEntry, scopeOf, summarizeCoverage, type TokenScope } from './coverage.js';
 import { deltaE } from './colors.js';
-import type { ColorOccurrence } from './types.js';
+import { followPrimary, isBrandName, spread } from './extractors/primary.js';
+import type { ColorOccurrence, PaletteColor } from './types.js';
 import { applyBudget, computeMetrics, totalWords, WORD_FLOOR } from './voice/metrics.js';
 
 /**
@@ -26,6 +27,7 @@ function mergeMeta(results) {
   const pendingFonts = [...new Set(metas.flatMap((m) => m.pendingFonts ?? []))].sort();
   const degraded = [...new Set(metas.flatMap((m) => m.degraded ?? []))];
   const errors = metas.flatMap((m) => m.errors ?? []);
+  const sessionWarnings = [...new Set(metas.flatMap((m) => m.sessionWarnings ?? []))];
   return {
     meta: {
       ...home.meta,
@@ -34,6 +36,7 @@ function mergeMeta(results) {
       ...(pendingFonts.length ? { pendingFonts } : {}),
       ...(degraded.length ? { degraded } : {}),
       ...(errors.length ? { errors } : {}),
+      ...(sessionWarnings.length ? { sessionWarnings } : {}),
     },
   };
 }
@@ -47,8 +50,42 @@ function normalizeHex(c: string): string | null {
   return /^#[0-9a-f]{6}$/i.test(c) ? c.toLowerCase() : null;
 }
 
-function mergeColors(results) {
+const WEAK_RULES = ['token', 'chromatic', 'neutral-rescue-token', 'not-text', 'not-background', 'not-quiet-button'];
+
+/**
+ * The homepage's colours, with the primary that other pages share when no page agrees with the homepage.
+ * It has to be the choice of at least two pages and a third of the crawl, ahead of every other choice, and one of those pages
+ * needs evidence as strong as the homepage's. A black, white or grey needs more than half of the pages and a homepage with weak evidence.
+ */
+function withSharedPrimary(results) {
   const base = results[0].colors;
+  const home = normalizeHex(base?.semantic?.primary ?? '');
+  const evidence = base?.semanticEvidence?.primary;
+  const pages = results.map(({ colors }) => ({ colors, hex: normalizeHex(colors?.semantic?.primary ?? '') })).filter(({ hex }) => hex);
+  const agreeing = (hex: string, among = pages) => among.filter((other) => deltaE(hex, other.hex) < 10);
+  if (!home || !evidence || agreeing(home).length > 1 || evidence.tokens?.some(isBrandName)) return base;
+  // A page whose primary is only its text or background colour has no vote, unless its main button has that colour.
+  const elected = pages.filter(({ colors, hex }) => colors.semanticEvidence?.primary?.rule === 'main-button'
+    || ![colors.semantic.text, colors.semantic.background].some((plain) => plain && deltaE(hex, normalizeHex(plain)) < 3));
+  const isWeak = (rule?: string) => !rule || WEAK_RULES.includes(rule);
+  const weak = isWeak(evidence.rule);
+  const shared = elected.find(({ hex }) => {
+    const votes = agreeing(hex, elected);
+    return votes.length > 1 && votes.length * 3 >= results.length
+      && pages.every((other) => deltaE(hex, other.hex) < 10 || agreeing(other.hex).length < votes.length)
+      && (weak || votes.some(({ colors }) => !isWeak(colors.semanticEvidence?.primary?.rule)))
+      && (spread(hex) >= 0.25 || (weak && votes.length * 2 > results.length));
+  })?.colors;
+  if (!shared) return base;
+  return {
+    ...base,
+    semantic: { ...base.semantic, primary: shared.semantic.primary },
+    semanticEvidence: { ...base.semanticEvidence, primary: shared.semanticEvidence?.primary },
+  };
+}
+
+function mergeColors(results) {
+  const base = withSharedPrimary(results);
 
   // Pool all palette entries with their source page index
   const allColors = [];
@@ -57,6 +94,8 @@ function mergeColors(results) {
       allColors.push({ ...c, _pageIdx: pageIdx });
     });
   });
+
+  const fromPart = (c: PaletteColor) => !!c.sources?.includes('web component');
 
   // Perceptual dedup across all pages
   const merged = [];
@@ -84,7 +123,7 @@ function mergeColors(results) {
     // The elected primary stays canonical for its cluster even when a shade counts higher.
     const primaryNorm = base.semantic?.primary ? normalizeHex(base.semantic.primary) : null;
     const best = similar.find((x) => primaryNorm && x.normalized === primaryNorm)
-      ?? similar.sort((a, b) => b.count - a.count)[0];
+      ?? similar.sort((a, b) => Number(fromPart(a)) - Number(fromPart(b)) || b.count - a.count)[0];
     const totalCount = similar.reduce((s, x) => s + (x.count || 0), 0);
     const pageCount = pagesSeen.size;
 
@@ -113,14 +152,14 @@ function mergeColors(results) {
   const occurrenceMap = new Map<string, ColorOccurrence>();
   results.forEach((r) => {
     (r.colors?.occurrences || []).forEach((o) => {
-      const key = `${o.hex}|${o.paints}`;
+      const key = `${o.hex}|${o.paints}|${o.slot}`;
       const row = occurrenceMap.get(key);
       if (row) { row.count += o.count; row.area += o.area; }
       else occurrenceMap.set(key, { ...o });
     });
   });
   const occurrences = Array.from(occurrenceMap.values())
-    .sort((a, b) => b.count - a.count || a.hex.localeCompare(b.hex) || a.paints.localeCompare(b.paints));
+    .sort((a, b) => b.count - a.count || a.hex.localeCompare(b.hex) || a.paints.localeCompare(b.paints) || String(a.slot).localeCompare(String(b.slot)));
 
   // CSS variables: union, first occurrence wins
   const cssVariables: Record<string, any> = {};
@@ -131,7 +170,7 @@ function mergeColors(results) {
     }
   });
 
-  return {
+  const colors = {
     ...base,
     semantic,
     ...(Object.keys(semanticEvidence).length ? { semanticEvidence } : {}),
@@ -139,6 +178,8 @@ function mergeColors(results) {
     palette: merged,
     cssVariables,
   };
+  if (Object.keys(semantic).length > Object.keys(results[0].colors?.semantic ?? {}).length || base !== results[0].colors) followPrimary(colors);
+  return colors;
 }
 
 function mergeTypography(results) {
@@ -146,20 +187,26 @@ function mergeTypography(results) {
 
   // Dedup styles by (family, size, weight) tuple, sum counts
   const styleMap = new Map();
+  // The role stays the first seen: drift groups styles by it. Case and spacing are each the most used value.
+  const VOTED = ['transform', 'spacing', 'lineHeight'];
+  const votes = new Map<string, Map<unknown, number>>();
   const stylePages = new Map<string, Set<number>>();
   results.forEach((r, pageIdx) => {
     (r.typography?.styles || []).forEach(s => {
       const key = `${s.family}|${s.size}|${s.weight}`;
-      if (!styleMap.has(key)) {
-        styleMap.set(key, { ...s, count: 1, pageCount: 1 });
-        stylePages.set(key, new Set([pageIdx]));
-      } else {
-        styleMap.get(key).count++;
-        stylePages.get(key).add(pageIdx);
-        styleMap.get(key).pageCount = stylePages.get(key).size;
+      const count = s.count || 1;
+      styleMap.set(key, { ...(styleMap.get(key) ?? s), count: (styleMap.get(key)?.count ?? 0) + count });
+      stylePages.set(key, (stylePages.get(key) ?? new Set()).add(pageIdx));
+      for (const prop of VOTED) {
+        const tally = votes.get(`${key}|${prop}`) ?? new Map<unknown, number>();
+        votes.set(`${key}|${prop}`, tally.set(s[prop], (tally.get(s[prop]) ?? 0) + count));
       }
     });
   });
+  for (const [key, style] of styleMap) {
+    style.pageCount = stylePages.get(key)!.size;
+    for (const prop of VOTED) style[prop] = [...votes.get(`${key}|${prop}`)!].reduce((best, vote) => (vote[1] > best[1] ? vote : best))[0];
+  }
 
   // Merge sources. variableAxes is an array of objects, so the generic Set
   // union below would not dedupe it by axis — handle it explicitly afterwards.
@@ -209,19 +256,25 @@ function mergeTypography(results) {
 function fingerprintComponent(c) {
   const base = c.states?.default || c;
   return [
-    base.backgroundColor || '', base.color || '', base.borderRadius || '',
-    base.fontSize || '', base.fontWeight || '', base.border || ''
+    base.backgroundColor || '', base.backgroundImage || '', base.color || '', base.borderRadius || '',
+    base.fontSize || '', base.fontWeight || '', base.border || '', base.padding || ''
   ].join('|');
 }
 
-function mergeComponentArray(arrays) {
+function mergeComponentArray(arrays, keyOf = fingerprintComponent) {
   const map = new Map();
   arrays.flat().forEach(item => {
-    const key = fingerprintComponent(item);
+    const key = keyOf(item);
     if (!map.has(key)) {
       map.set(key, { ...item, count: item.count || 1 });
     } else {
-      map.get(key).count += (item.count || 1);
+      const kept = map.get(key);
+      kept.count += (item.count || 1);
+      if (item.states) kept.states = { ...item.states, ...kept.states };
+      if (!item.disabled) delete kept.disabled;
+      if (item.aboveFold) kept.aboveFold = true;
+      if (kept.source === 'frame' && !item.source) delete kept.source;
+      if (item.types) kept.types = [...new Set([...(kept.types ?? [kept.specificType].filter(Boolean)), ...item.types])];
     }
   });
   return [...map.values()].sort((a, b) => b.count - a.count);
@@ -267,12 +320,24 @@ function mergeComponentGroups(groupObjects) {
   return merged;
 }
 
+/** One entry per region, from the first page that has it: a site repeats its header and footer. */
+function mergeNavigation(results) {
+  const regions = new Map();
+  for (const entry of results.flatMap(r => r.components?.navigation || [])) if (!regions.has(entry.region) || regions.get(entry.region).links < 2 && entry.links > regions.get(entry.region).links) regions.set(entry.region, entry);
+  return [...regions.values()];
+}
+
 function mergeComponents(results) {
   return {
     buttons: mergeComponentArray(results.map(r => r.components?.buttons || [])),
     inputs:  mergeComponentGroups(results.map(r => r.components?.inputs).filter(Boolean)),
     links:   mergeComponentArray(results.map(r => r.components?.links || [])),
     badges:  mergeComponentGroups(results.map(r => r.components?.badges).filter(Boolean)),
+    cards:   mergeComponentArray(results.map(r => r.components?.cards || []), (c) => `${fingerprintComponent(c)}|${c.states?.default?.boxShadow}`).slice(0, 12),
+    navigation: mergeNavigation(results),
+    // Bands belong to one page, so they are not mixed.
+    sections: results.map(r => r.components?.sections || []).find((sections) => sections.length) ?? [],
+    ...Object.fromEntries(['iconButtons', 'tabs', 'accordions'].map((kind) => [kind, mergeComponentArray(results.map(r => r.components?.[kind] || []), (c) => [fingerprintComponent(c), c.states?.default?.boxShadow, c.states?.default?.borderBottom, kind === 'iconButtons' && `${c.box?.width}x${c.box?.height}`, JSON.stringify(c.selected)].join('|')).slice(0, 8)])),
   };
 }
 
@@ -433,6 +498,7 @@ function mergeMotion(results) {
  */
 function mergeWcag(results) {
   const map = new Map();
+  const ways = new Map();
   for (const r of results) {
     for (const p of r.wcag || []) {
       // Size class is part of the identity: the same colour pair carries a
@@ -444,7 +510,11 @@ function mergeWcag(results) {
       const entry = map.get(key);
       if (!entry) {
         map.set(key, { ...p });
+        ways.set(key, { [p.fg]: p.count ?? 0 });
       } else {
+        const way = ways.get(key);
+        way[p.fg] = (way[p.fg] ?? 0) + (p.count ?? 0);
+        if (way[p.fg] > way[entry.fg]) Object.assign(entry, { fg: p.fg, bg: p.bg });
         if (p.count != null) entry.count = (entry.count ?? 0) + p.count;
         // Report the smallest occurrence across pages: it is closest to failing.
         if (p.fontSize != null && (entry.fontSize == null || p.fontSize < entry.fontSize)) {
@@ -566,13 +636,12 @@ export function mergeResults(results) {
     motion: mergeMotion(results),
     components: mergeComponents(results),
     breakpoints: [
-      ...new Map(
-        results.flatMap(r => r.breakpoints || []).map(b => [b.px, b])
-      ).values()
+      ...results.flatMap(r => r.breakpoints || []).reduce((widths, b) => widths.set(b.px, b.count ? { ...b, count: b.count + (widths.get(b.px)?.count ?? 0) } : b), new Map()).values()
     ].sort((a: any, b: any) => parseInt(b.px) - parseInt(a.px)),
     iconSystem: mergeByName(results, r => r.iconSystem),
     frameworks: mergeByName(results, r => r.frameworks),
     ...(results.some(r => r.wcag) ? { wcag: mergeWcag(results) } : {}),
+    ...(results.some(r => r.wcagUngraded) ? { wcagUngraded: results.reduce((sum, r) => sum + (r.wcagUngraded || 0), 0) } : {}),
     // Metrics are not merged: the variation between pages is the signal. Root
     // keeps the homepage's own, each page keeps its own, as with rawColors.
     ...(home.voice !== undefined ? { voice: home.voice } : {}),
@@ -587,6 +656,7 @@ export function mergeResults(results) {
     pages: results.map(r => ({
       url: r.url,
       extractedAt: r.extractedAt,
+      ...(r.meta?.errorPage ? { errorPage: true } : {}),
       ...(r.colors?.rawColors ? { rawColors: r.colors.rawColors } : {}),
       ...(r.voice !== undefined ? { voice: r.voice } : {}),
       ...(r.voiceSkipped ? { voiceSkipped: r.voiceSkipped } : {}),

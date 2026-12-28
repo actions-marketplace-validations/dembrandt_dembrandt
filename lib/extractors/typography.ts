@@ -1,3 +1,4 @@
+import { familyName } from './label.js';
 import type { VariableFontAxis } from '../types.js';
 
 /**
@@ -29,7 +30,8 @@ const UA_DEFAULT_FAMILIES = new Set(['times', 'times new roman', 'serif']);
  * So a family must carry real usage to stay: at least MIN_FAMILY_SHARE of counted
  * elements, and at least MIN_FAMILY_COUNT of them. The share is what does the
  * work — an absolute floor alone would either strip a small page bare or let a
- * widget through on a large one. Nothing is deleted silently: the dropped
+ * widget through on a large one. A face that sets a visible h1 stays whatever its
+ * share, since widgets do not set the page headline. Nothing is deleted silently: the dropped
  * families are reported so a caller can see what the floor removed.
  *
  * Pure and exported so the floor is unit-testable without a browser.
@@ -37,7 +39,7 @@ const UA_DEFAULT_FAMILIES = new Set(['times', 'times new roman', 'serif']);
 const MIN_FAMILY_SHARE = 0.02;
 const MIN_FAMILY_COUNT = 3;
 
-export function applyFamilyUsageFloor<T extends { family: string; count?: number }>(
+export function applyFamilyUsageFloor<T extends { family: string; count?: number; h1?: boolean }>(
   styles: T[],
 ): { styles: T[]; filteredFamilies: string[] } {
   const totals: Record<string, number> = {};
@@ -53,6 +55,7 @@ export function applyFamilyUsageFloor<T extends { family: string; count?: number
   // Never strip the page down to nothing: if no family clears the floor, the
   // page is small enough that every family it uses is part of its type system.
   if (keep.size === 0) return { styles, filteredFamilies: [] };
+  for (const s of styles) if (s.h1) keep.add(s.family);
 
   return {
     styles: styles.filter((s) => keep.has(s.family)),
@@ -173,6 +176,19 @@ export async function extractTypography(page) {
       });
 
     const seen = new Map();
+    // Text a reader sees. A line far taller than its text only centres a label, unless the text runs over several.
+    const read = (el: Element, line: number, size: number) => {
+      const box = el.getBoundingClientRect();
+      if (!el.checkVisibility() || box.width <= 2 || line > size * 2.5 && box.height < line * 1.5) return false;
+      for (let n = el.parentElement, up = 0; n && up < 4; n = n.parentElement, up++) {
+        const { width, height } = n.getBoundingClientRect();
+        if (width > 2 && height > 2) continue;
+        const { overflow, display } = getComputedStyle(n);
+        if (overflow !== 'visible' && display !== 'contents') return false;
+      }
+      return true;
+    };
+    const lineHeights = new Map<string, Map<string | null, number>>();
     const variationSettings: string[] = [];
     const featureSettings: string[] = [];
     // family -> total directly-contained visible body text length. Drives the
@@ -408,31 +424,41 @@ export async function extractTypography(page) {
       // size heuristic; counting it lets a display face out-vote the real body
       // font on heading-heavy pages (e.g. SF Pro Display beating SF Pro Text on
       // apple.com). Restrict the vote to the typical reading-copy range.
+      let directTextLen = 0;
+      el.childNodes.forEach((node: ChildNode) => {
+        if (node.nodeType === 3) directTextLen += (node.textContent || "").trim().length;
+      });
       if (context === "body" && size >= 11 && size <= 24) {
-        let directTextLen = 0;
-        el.childNodes.forEach((node: ChildNode) => {
-          if (node.nodeType === 3) directTextLen += (node.textContent || "").trim().length;
-        });
         if (directTextLen > 0) familyBodyWeight[family] = (familyBodyWeight[family] || 0) + directTextLen;
       }
 
+      const h1Rect = el.tagName === "H1" ? el.getBoundingClientRect() : null;
+      const h1TextOnScreen = () => { const r = document.createRange(); r.selectNodeContents(el); return Array.from(r.getClientRects()).some((t) => t.width > 1 && t.right > 0 && t.left < document.documentElement.clientWidth); };
+      const isH1 = Boolean(h1Rect && h1Rect.width > 1 && h1Rect.height > 1 && h1Rect.right > 0 && h1Rect.left < document.documentElement.clientWidth
+        && h1Rect.bottom + window.scrollY > 0 && h1TextOnScreen()
+        && !(() => { for (let n: Element | null = el; n; n = n.parentElement) if (/rect\(\s*0(px)?[\s,]+0(px)?[\s,]+0(px)?[\s,]+0(px)?\s*\)/.test(getComputedStyle(n).clip || '')) return true; return false; })()
+        && !(() => { for (let n: Element | null = el; n; n = n.parentElement) if (/inset\(\s*(50|100)%/.test(getComputedStyle(n).clipPath || '')) return true; return false; })()
+        && (typeof el.checkVisibility !== 'function' || el.checkVisibility({ opacityProperty: true, visibilityProperty: true })));
       const key = `${family}|${size}|${weight}|${context}|${letterSpacing}|${textTransform}`;
+      let lineHeightValue = null;
+      if (lineHeight !== 'normal') {
+        const lhNum = parseFloat(lineHeight);
+        if (lineHeight.includes('px')) {
+          lineHeightValue = lhNum > 0 && size > 0 ? (lhNum / size).toFixed(2) : null;
+        } else {
+          lineHeightValue = lhNum.toFixed(2);
+        }
+      }
+
+      const lines = lineHeights.get(key) ?? new Map<string | null, number>();
+      lineHeights.set(key, lines.set(lineHeightValue, (lines.get(lineHeightValue) ?? 0) + (directTextLen && read(el, parseFloat(lineHeight), size) ? directTextLen : 0)));
       if (seen.has(key)) {
         // First occurrence still defines the style, but how often it recurs is
         // the only evidence that separates a real type token from one element
         // that a third-party embed dropped on the page.
         seen.get(key).count++;
+        if (isH1) seen.get(key).h1 = true;
         return;
-      }
-
-      let lineHeightValue = null;
-      if (lineHeight !== 'normal') {
-        const lhNum = parseFloat(lineHeight);
-        if (lineHeight.includes('px')) {
-          lineHeightValue = (lhNum / size).toFixed(2);
-        } else {
-          lineHeightValue = lhNum.toFixed(2);
-        }
       }
 
       seen.set(key, {
@@ -446,9 +472,13 @@ export async function extractTypography(page) {
         spacing: letterSpacing !== "normal" ? letterSpacing : null,
         transform: textTransform !== "none" ? textTransform : null,
         isFluid: isFluid || undefined,
+        h1: isH1 || undefined,
         fontFeatures: fontFeatures || undefined,
       });
     });
+
+    // One size can be set on several line heights: the menu's, a label's, the paragraphs'. The style carries the one most text is set on; one far taller than the text only centres a label.
+    for (const [key, lines] of lineHeights) seen.get(key).lineHeight = [...lines].reduce((most, next) => next[1] > most[1] ? next : most)[0];
 
     const result = Array.from(seen.values()).sort((a, b) => {
       const aSize = parseFloat(a.size);
@@ -502,7 +532,9 @@ export async function extractTypography(page) {
     }
   }
 
-  const { styles, filteredFamilies } = applyFamilyUsageFloor(data.styles);
+  const floored = applyFamilyUsageFloor(data.styles);
+  const styles = floored.styles.map(({ h1: _h1, ...style }) => style);
+  const { filteredFamilies } = floored;
 
   const hosted = [
     ...data.sources.googleFonts,
@@ -512,15 +544,19 @@ export async function extractTypography(page) {
     data.sources.customFonts, data.loadedFamilies, styles.map((s) => s.family), hosted,
   );
 
+  const named = <T extends { family: string }>(style: T): T => {
+    const { fallbacks } = style as { fallbacks?: string | null };
+    return { ...style, family: familyName(style.family), ...(fallbacks && { fallbacks: fallbacks.split(', ').map(familyName).join(', ') }) };
+  };
   return {
-    styles,
+    styles: styles.map(named),
     sources: {
       ...data.sources,
-      customFonts,
+      customFonts: [...new Set(customFonts.map(familyName))],
       ...(variableAxes.length ? { variableAxes } : {}),
       ...(openTypeFeatures.length ? { openTypeFeatures } : {}),
       urls,
-      ...(filteredFamilies.length ? { filteredFamilies } : {}),
+      ...(filteredFamilies.length ? { filteredFamilies: filteredFamilies.map(familyName) } : {}),
     },
   };
 }

@@ -183,3 +183,69 @@ test('terminalLink degrades to plain text when the terminal cannot hyperlink', (
   const link = terminalLink('https://example.test', 'label');
   assert.ok(link.includes('example.test') || link.includes('label'), link);
 });
+
+test('a button and an input print their rendered height in the default state', () => {
+  const box = { height: 40, boxSizing: 'border-box', lineHeight: '20px', minHeight: 'auto', derivedHeight: 38 };
+  const out = render({
+    ...MINIMAL,
+    components: {
+      buttons: [{ confidence: 'high', states: { default: { backgroundColor: '#1a73e8', color: '#fff' } }, box }],
+      inputs: { text: [{ specificType: 'text', box, states: { default: { backgroundColor: '#fff' } } }] },
+      links: [], badges: {},
+    } as never,
+  }).join('\n');
+  assert.equal((out.match(/height: 40px/g) ?? []).length, 2);
+});
+
+test('a pill button prints 9999px, not the computed maximum length', () => {
+  const out = render({
+    ...MINIMAL,
+    components: {
+      buttons: [{ confidence: 'high', states: { default: { backgroundColor: '#1a73e8', borderRadius: '3.35544e+07px' } } }],
+      links: [], badges: {},
+    } as never,
+  }).join('\n');
+  assert.ok(out.includes('radius: 9999px'), out);
+  assert.ok(!out.includes('e+07'));
+});
+
+test('a translucent colour keeps its alpha in the hex column', () => {
+  const out = render({
+    ...MINIMAL,
+    components: {
+      buttons: [{ confidence: 'high', states: { default: { backgroundColor: 'rgba(255, 255, 255, 0.05)' } } }],
+      links: [], badges: {},
+    } as never,
+  }).join('\n');
+  assert.ok(out.includes('#ffffff0d'), out);
+});
+
+test('transparent padding layers are dropped from a shadow', () => {
+  const empty = 'rgba(0, 0, 0, 0) 0px 0px 0px 0px';
+  const out = render({
+    ...MINIMAL,
+    shadows: [
+      { shadow: `${empty}, ${empty}, rgba(0, 0, 0, 0.5) 0px 25px 50px -12px`, confidence: 'high', count: 9 },
+      { shadow: `${empty}, ${empty}`, confidence: 'high', count: 3 },
+    ] as never,
+  }).join('\n');
+  assert.ok(out.includes('● rgba(0, 0, 0, 0.5) 0px 25px 50px -12px'), out);
+  assert.ok(!out.includes('rgba(0, 0, 0, 0) 0px'));
+});
+
+test('hidden colours point at the flag that writes them', () => {
+  const palette = Array.from({ length: 25 }, (_, i) => ({ color: `#0000${(i + 16).toString(16)}`, confidence: 'high' }));
+  const out = render({ ...MINIMAL, colors: { semantic: {}, palette, cssVariables: {} } as never }).join('\n');
+  assert.ok(out.includes('more, all written by --save-output'), out);
+});
+
+test('every component prints its measured states, and nothing for an unchanged one', () => {
+  const out = render({ ...MINIMAL, components: {
+    buttons: [{ confidence: 'high', states: { default: { backgroundColor: '#0000ff', color: '#ffffff' }, hover: { backgroundColor: '#000099', boxShadow: 'none' }, focus: { outline: '3px solid #ff9900' }, active: null } }],
+    inputs: { text: [{ specificType: 'text', states: { default: { color: '#222222' }, hover: { border: '1px solid #333333' }, focus: null } }] },
+    links: [{ color: '#0000ee', states: { default: { textDecoration: 'none' }, hover: { textDecoration: 'underline' } } }],
+    badges: { all: [{ confidence: 'high', variant: 'neutral', color: '#222222', states: { hover: { backgroundColor: '#dddddd' } } }], byVariant: {} },
+  } } as never).join('\n');
+  for (const line of [/Hover bg: .*#000099 .*shadow: none/, /Focus outline: 3px solid #ff9900/, /Hover border: 1px solid #333333/, /Hover decoration: underline/, /Hover bg: .*#dddddd/]) assert.match(out, line);
+  assert.doesNotMatch(out, /Active/);
+});

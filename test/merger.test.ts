@@ -103,6 +103,14 @@ test('mergeResults unions palette with perceptual dedup, pageCount and count', (
   assert.equal(merged.colors.semantic.secondary, '#00aa00');
 });
 
+test('the colour a page paints itself stands for its cluster before one from a web component', () => {
+  const own = page('https://example.com/', { colors: { semantic: {}, palette: [color('#0050d0', 5, 'high')], cssVariables: {} } });
+  const part = page('https://example.com/a', { colors: { semantic: {}, palette: [{ ...color('#0a5ae0', 9, 'high'), sources: ['web component'] }], cssVariables: {} } });
+  const [merged] = mergeResults([own, part]).colors.palette;
+  assert.equal(merged.normalized, '#0050d0');
+  assert.equal(merged.count, 14);
+});
+
 test('mergeResults dedupes typography by family/size/weight and sums spacing', () => {
   const style = (family, size, weight) => ({ family, size, weight });
   const home = page('https://a.test', {
@@ -291,6 +299,22 @@ test('components dedup by fingerprint and sum counts', () => {
   const merged = mergeResults([a, b]);
   assert.equal(merged.components.buttons.length, 2, 'identical buttons collapse');
   assert.equal(merged.components.buttons[0].count, 2, 'the repeated variant leads');
+});
+
+test('buttons that differ only in padding stay separate size variants', () => {
+  const sized = (padding, h) => ({ variant: 'primary', backgroundColor: '#1a73e8', color: '#fff', borderRadius: '8px', padding, box: { height: h, boxSizing: 'border-box', lineHeight: '20px', minHeight: 'auto', derivedHeight: h } });
+  const a = page('https://a.com/', { components: { buttons: [sized('8px 12px', 36)], inputs: {}, links: [], badges: {} } });
+  const b = page('https://a.com/x', { components: { buttons: [sized('14px 20px', 48)], inputs: {}, links: [], badges: {} } });
+  const merged = mergeResults([a, b]);
+  assert.deepEqual(merged.components.buttons.map((x) => x.box.height).sort(), [36, 48]);
+});
+
+test('inputs that share a style keep the types of every page', () => {
+  const input = (specificType) => ({ specificType, types: [specificType], backgroundColor: '#fff', border: '1px solid #ddd' });
+  const a = page('https://a.com/', { components: { buttons: [], links: [], inputs: { text: [input('email')] }, badges: {} } });
+  const b = page('https://a.com/x', { components: { buttons: [], links: [], inputs: { text: [input('search')] }, badges: {} } });
+  const merged = mergeResults([a, b]);
+  assert.deepEqual(merged.components.inputs.text[0].types, ['email', 'search']);
 });
 
 test('grouped components keep their grouping keys through the merge', () => {
@@ -630,4 +654,115 @@ test('a style seen in several contexts on one page counts that page once', () =>
   assert.equal(s.pageCount, 2);
   assert.equal(s.count, 4);
   assert.equal(s.scope, 'site');
+});
+
+test('occurrences sum per slot across pages, and keep slots apart', () => {
+  const row = (slot, count) => ({ hex: '#111111', paints: 'text', slot, count, area: 0, cssVar: null, state: null });
+  const merged = mergeResults([
+    page('https://a.test/', { colors: { palette: [], semantic: {}, cssVariables: {}, occurrences: [row('main', 2), row('footer', 1)] } }),
+    page('https://a.test/x', { colors: { palette: [], semantic: {}, cssVariables: {}, occurrences: [row('main', 3)] } }),
+  ]);
+  assert.deepEqual(merged.colors.occurrences.map((o) => [o.slot, o.count]), [['main', 5], ['footer', 1]]);
+});
+
+test('a crawl sums how often each page uses a style, so the body text stays the most used', () => {
+  const style = (size, count) => ({ family: 'Inter', size, weight: 400, context: 'body', count });
+  const one = () => page('https://a.test/', { typography: { styles: [style('18px', 2), style('16px', 400)], sources: {} } });
+  const merged = mergeResults([one(), one()]);
+  assert.deepEqual(merged.typography.styles.map((s) => [s.size, s.count, s.pageCount]).sort(), [['16px', 800, 2], ['18px', 4, 2]]);
+});
+
+test('a merged style takes its case and tracking from its most used form, and keeps its role and row', () => {
+  const style = (size, count, extra) => ({ family: 'Inter', size, weight: 400, context: 'body', transform: null, spacing: null, count, ...extra });
+  const one = () => page('https://a.test/', { typography: { styles: [
+    style('18px', 2, {}), style('16px', 1, { context: 'link', transform: 'uppercase' }), style('16px', 8, { transform: 'uppercase', spacing: '2px' }), style('16px', 397, {}),
+  ], sources: {} } });
+  const { styles } = mergeResults([one(), one()]).typography;
+  assert.equal(styles.length, 2);
+  const { context, transform, spacing, count, pageCount } = styles.find((s) => s.size === '16px');
+  assert.deepEqual({ context, transform, spacing, count, pageCount }, { context: 'link', transform: null, spacing: null, count: 812, pageCount: 2 });
+});
+
+test('case, letter spacing and line height of a merged style are each the most used value', () => {
+  const style = (count, transform, lineHeight) => ({ family: 'Inter', size: '16px', weight: 400, context: 'label', transform, spacing: null, lineHeight, count });
+  const [merged] = mergeResults([
+    page('https://x.test/', { typography: { styles: [style(30, 'uppercase', '1.20'), style(40, null, '1.50')], sources: {} } }),
+    page('https://x.test/a', { typography: { styles: [style(30, 'uppercase', '1.50')], sources: {} } }),
+  ]).typography.styles;
+  assert.deepEqual([merged.transform, merged.lineHeight, merged.spacing, merged.count], ['uppercase', '1.50', null, 100]);
+});
+
+test('a component keeps the states one page measured when another page could not', () => {
+  const rest = { backgroundColor: '#0000ff' };
+  const withButton = (url: string, button: object) => page(url, { components: { buttons: [button], inputs: {}, links: [], badges: {} } });
+  const [button] = mergeResults([
+    withButton('https://x.test/', { disabled: true, states: { default: rest } }),
+    withButton('https://x.test/a', { states: { default: rest, hover: { backgroundColor: '#000099' }, focus: null } }),
+    withButton('https://x.test/b', { states: { default: rest, hover: { backgroundColor: '#ff0000' } } }),
+  ]).components.buttons;
+  assert.deepEqual(button.states, { default: rest, hover: { backgroundColor: '#000099' }, focus: null });
+  assert.equal('disabled' in button, false);
+  assert.equal(button.count, 3);
+});
+
+test('mergeResults keeps the direction of a contrast pair that most pages show', () => {
+  const merged = mergeResults([page('https://a.test', { wcag: [{ fg: '#1b1b1b', bg: '#adadad', ratio: 7.6, count: 2 }] }), page('https://a.test/b', { wcag: [{ fg: '#adadad', bg: '#1b1b1b', ratio: 7.6, count: 3 }] })]);
+  assert.deepEqual(merged.wcag.map(({ fg, bg, count }) => [fg, bg, count]), [['#adadad', '#1b1b1b', 5]]);
+});
+
+test('mergeResults keeps the header that has links over one with icons only', () => {
+  const header = (links: number) => ({ components: { navigation: [{ region: 'header', links, box: { width: 1280, height: 64 }, states: { default: {} } }] } });
+  const merged = mergeResults([page('https://a.test', header(1)), page('https://a.test/b', header(4)), page('https://a.test/c', header(9))]);
+  assert.equal(merged.components.navigation[0].links, 4);
+});
+
+test('a crawl takes the primary most pages elect when the homepage stands alone on usage', () => {
+  const merged = (rule: string, ...primaries: string[]) => crawl(rule, [], primaries);
+  const crawl = (rule: string, tokens: string[], primaries: string[], text = '#222222', others = 'cta') => mergeResults(primaries.map((primary, i) => page(`https://a.test/${i}`, { colors: {
+    palette: [{ color: primary, normalized: primary, count: 9, confidence: 'high', ...(i ? {} : { variantOf: 'primary' }) }],
+    semantic: { primary, text, ...(i ? {} : { accent: '#1010c0' }) }, cssVariables: {},
+    semanticEvidence: { primary: { decision: 'elected', rule: i ? others : rule, reason: '', tokens: i ? [] : tokens, alternates: [] } },
+  } }))).colors;
+  assert.equal(merged('token', '#e11d48', '#0000bf', '#0000bf').semantic.primary, '#0000bf');
+  assert.equal(merged('class', '#e11d48', '#0000bf', '#0000bf').semantic.primary, '#0000bf');
+  assert.equal(merged('cta', '#e11d48', '#0000bf', '#0000bf').semantic.primary, '#0000bf');
+  assert.equal(merged('token', '#e11d48', '#0000bf', '#e11d49').semantic.primary, '#e11d48');
+  assert.equal(merged('token', '#e11d48', '#0000bf').semantic.primary, '#e11d48');
+  assert.equal(merged('token', '#e11d48', '#0000bf', '#00aa00').semantic.primary, '#e11d48');
+  assert.equal(crawl('token', [], ['#2563eb', '#0f172a', '#0f172a'], '#0f172a').semantic.primary, '#2563eb');
+  assert.equal(crawl('token', ['--brand-primary'], ['#e11d48', '#0000bf', '#0000bf']).semantic.primary, '#e11d48');
+  assert.equal(merged('cta', '#e11d48', '#0000bf', '#0000bf', '#00aa00').semantic.primary, '#0000bf');
+  assert.equal(merged('cta', '#e11d48', '#0000bf', '#00aa00').semantic.primary, '#e11d48');
+  assert.equal(merged('cta', '#e11d48', '#222222', '#222222').semantic.primary, '#e11d48');
+  assert.equal(crawl('cta', [], ['#e11d48', '#0000bf', '#0000bf'], '#222222', 'chromatic').semantic.primary, '#e11d48');
+  assert.equal(crawl('cta', [], ['#111111', ...Array(7).fill('#111111'), '#0000bf', '#0000bf'], '#111111').semantic.primary, '#111111');
+  assert.equal(merged('cta', '#e11d48', ...Array(7).fill('#222222'), '#0000bf', '#0000bf').semantic.primary, '#e11d48');
+  assert.equal(merged('cta', '#e11d48', '#0000bf', '#0000bf', '#00aa00', '#00aa00').semantic.primary, '#e11d48');
+  assert.equal(merged('cta', '#e11d48', '#0000bf', '#0000bf', '#00aa00', '#ffaa00', '#00aaff', '#aa00ff').semantic.primary, '#e11d48');
+  const moved = merged('token', '#e11d48', '#0000bf', '#0000bf');
+  assert.equal(moved.semantic.accent, undefined);
+  assert.deepEqual(moved.palette.filter((c) => c.variantOf).map((c) => c.normalized), ['#0000bf']);
+});
+
+test('pages whose main button has the colour of the copy have a vote', () => {
+  const crawl = (home: string, first: string) => mergeResults([[home, first], ['#111111', 'main-button'], ['#111111', 'main-button']].map(([primary, rule], i) => page(`https://a.test/${i}`, {
+    colors: { palette: [], semantic: { primary, text: '#111111' }, cssVariables: {}, semanticEvidence: { primary: { decision: 'elected', rule, reason: '', tokens: [], alternates: [] } } },
+    components: { buttons: [{ states: { default: {} }, text: 'Go', ...(i && { aboveFold: true }) }] },
+  })));
+  const merged = crawl('#7c3aed', 'token');
+  assert.equal(merged.colors.semantic.primary, '#111111');
+  assert.equal(crawl('#0065ff', 'main-button').colors.semantic.primary, '#0065ff');
+  assert.equal(crawl('#ff5a00', 'main-button').colors.semantic.primary, '#ff5a00');
+  assert.equal(merged.components.buttons[0].aboveFold, true);
+});
+
+test('a button seen in a frame on one page and on another page itself is a button of the site', () => {
+  const button = (source?: string) => ({ states: { default: { backgroundColor: 'rgb(1, 2, 3)' } }, text: 'Go', ...(source && { source }) });
+  const merged = mergeResults([page('https://a.test/', { components: { buttons: [button('frame')] } }), page('https://a.test/x', { components: { buttons: [button()] } })]);
+  assert.deepEqual(merged.components.buttons.map((b: { source?: string; count: number }) => [b.source, b.count]), [[undefined, 2]]);
+});
+
+test('an error page in a crawl keeps its mark', () => {
+  const merged = mergeResults([page('https://a.test/', { meta: {} }), page('https://a.test/gone', { meta: { errorPage: true } })]);
+  assert.deepEqual(merged.pages.map((p: { errorPage?: boolean }) => p.errorPage), [undefined, true]);
 });

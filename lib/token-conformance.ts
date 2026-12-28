@@ -9,6 +9,8 @@ export interface DesignToken {
   /** Lowercase hex for a colour, pixels for a dimension. A `dimension` is one whose name says neither radius nor font size. */
   value: string | number;
   source: string;
+  /** The document itself types it `fontSize`, so its name decides nothing. */
+  typed?: true;
 }
 
 export type ConformanceCategory = 'color' | 'radius' | 'fontSize';
@@ -18,7 +20,7 @@ export interface OffTokenValue {
   value: string;
   count: number;
   nearest: { name: string; value: string } | null;
-  /** ΔE2000 for colours, pixels for dimensions. */
+  /** ΔE2000 for colours, pixels for dimensions; null when no token is close enough to suggest. */
   distance: number | null;
 }
 
@@ -41,6 +43,12 @@ export interface ConformanceReport {
 
 /** A rendered colour within this ΔE2000 of a token counts as that token. */
 export const COLOR_MATCH_DELTA_E = 2.3;
+/** Past these a token is another colour or another step of the scale, so naming it would be bad advice. */
+const SUGGEST_DELTA_E = 15;
+const SUGGEST_PX = 2;
+const SUGGEST_SHARE = 0.2;
+const PILL_PX = 999;
+const PILL_NAME = /(^|[.\-_])(full|pill)$/i;
 const ALIAS_DEPTH = 16;
 const ROOT_FONT_PX = 16;
 
@@ -64,11 +72,23 @@ function parseDimensionPx(value: Json | undefined): number | null {
   return null;
 }
 
+const PERCENT_SPACES = ['hsl', 'hwb'];
+const PLAIN_SPACES = ['lab', 'lch', 'oklab', 'oklch'];
+
+function cssColor(space: Json | undefined, components: Json | undefined): string | null {
+  if (typeof space !== 'string' || ['srgb', 'rgb'].includes(space) || !Array.isArray(components) || components.length < 3) return null;
+  const [a, b, c] = components;
+  if (PERCENT_SPACES.includes(space)) return `${space}(${a} ${b === 'none' ? b : `${b}%`} ${c === 'none' ? c : `${c}%`})`;
+  return PLAIN_SPACES.includes(space) ? `${space}(${a} ${b} ${c})` : `color(${space} ${a} ${b} ${c})`;
+}
+
 function parseColorHex(value: Json | undefined): string | null {
   if (typeof value === 'string') return convertColor(value)?.hex ?? null;
   if (!isObject(value)) return null;
   if (typeof value.hex === 'string') return convertColor(value.hex)?.hex ?? null;
   const c = value.components;
+  const css = cssColor(typeof value.colorSpace === 'string' ? value.colorSpace.toLowerCase() : value.colorSpace, c);
+  if (css) return convertColor(css)?.hex ?? null;
   if (Array.isArray(c) && c.length >= 3 && c.slice(0, 3).every((n) => typeof n === 'number')) {
     const to255 = (n: Json) => Math.round(Math.min(1, Math.max(0, n as number)) * 255);
     return convertColor(`rgb(${to255(c[0])}, ${to255(c[1])}, ${to255(c[2])})`)?.hex ?? null;
@@ -114,11 +134,13 @@ function resolveAlias(value: Json, byPath: Map<string, RawToken>, depth = 0): { 
  * `$type` down, `{group.token}` aliases resolve through the whole file, and a
  * typography composite contributes its `fontSize`. Anything else is skipped.
  */
-export function readTokenDocument(doc: Json, source: string): DesignToken[] {
+export function readTokenDocument(doc: Json, source: string, others: readonly Json[] = [], onUnreadable: (name: string) => void = () => {}): DesignToken[] {
   if (!isObject(doc)) return [];
   const raw: RawToken[] = [];
   collectTokens(doc, [], null, raw);
-  const byPath = new Map(raw.map((t) => [t.path, t]));
+  const borrowed: RawToken[] = [];
+  for (const other of others) if (isObject(other)) collectTokens(other, [], null, borrowed);
+  const byPath = new Map([...borrowed, ...raw].map((t) => [t.path, t]));
   const tokens: DesignToken[] = [];
   for (const t of raw) {
     const resolved = resolveAlias(t.value, byPath);
@@ -131,28 +153,31 @@ export function readTokenDocument(doc: Json, source: string): DesignToken[] {
     if (type === 'color') {
       const hex = parseColorHex(resolved.value);
       if (hex) tokens.push({ name: t.path, kind: 'color', value: hex, source });
+      else onUnreadable(t.path);
     } else if (type === 'dimension' || type === 'fontSize') {
       const px = parseDimensionPx(resolved.value);
-      if (px !== null) tokens.push({ name: t.path, kind: type === 'fontSize' ? 'fontSize' : dimensionKind(t.path), value: px, source });
+      if (px !== null) tokens.push({ name: t.path, kind: type === 'fontSize' ? 'fontSize' : dimensionKind(t.path), value: px, source, ...(type === 'fontSize' && { typed: true as const }) });
     }
   }
   return tokens;
 }
 
-export function parseTokenFile(text: string, source: string): DesignToken[] {
+export function parseTokenFile(text: string, source: string, onUnreadable?: (name: string) => void): DesignToken[] {
   let doc: Json;
   try {
     doc = JSON.parse(text);
   } catch {
     throw new Error(`${source}: not valid JSON`);
   }
-  const tokens = readTokenDocument(doc, source);
+  const unreadable: string[] = [];
+  const tokens = readTokenDocument(doc, source, [], (name) => { unreadable.push(name); onUnreadable?.(name); });
+  if (tokens.length === 0 && unreadable.length > 0) throw new Error(`${source}: no token could be read, unknown colour form or colour space: ${unreadable.slice(0, 5).join(', ')}`);
   if (tokens.length === 0) throw new Error(`${source}: no colour or dimension tokens found`);
   return tokens;
 }
 
 function pxOf(size: string | undefined): number | null {
-  const m = String(size ?? '').match(/(-?\d+(?:\.\d+)?)\s*px/);
+  const m = String(size ?? '').match(/(?<!\d)(-?\d+(?:\.\d+)?)\s*px/);
   return m ? Number(m[1]) : null;
 }
 
@@ -178,7 +203,7 @@ function renderedFontSizes(result: BrandingResult): Rendered[] {
   const bySize = new Map<string, number>();
   for (const s of result.typography?.styles ?? []) {
     const px = pxOf(s.size);
-    if (px !== null) bySize.set(`${px}px`, (bySize.get(`${px}px`) ?? 0) + (s.count ?? 1));
+    if (px) bySize.set(`${px}px`, (bySize.get(`${px}px`) ?? 0) + (s.count ?? 1));
   }
   return [...bySize].map(([value, count]) => ({ value, count }));
 }
@@ -201,6 +226,22 @@ function nearestDimension(px: number, tokens: DesignToken[]) {
   return best;
 }
 
+const closeEnough = (px: number, near: { token: DesignToken; distance: number }) =>
+  near.distance <= Math.max(SUGGEST_PX, SUGGEST_SHARE * Math.max(px, Number(near.token.value)));
+
+/** A dimension not declared as a radius can be a page width or a breakpoint, so it needs both the name and the usual 9999px. */
+const isPillToken = (t: DesignToken) => (t.kind === 'radius'
+  ? PILL_NAME.test(t.name) || Number(t.value) >= PILL_PX
+  : PILL_NAME.test(t.name) && Number(t.value) >= 9999);
+
+function nearestRadius(px: number, tokens: DesignToken[]) {
+  const exact = tokens.find((t) => t.value === px);
+  if (exact) return { token: exact, distance: 0 };
+  const pills = tokens.filter(isPillToken);
+  if (px >= PILL_PX) return pills.length ? { token: pills[0], distance: 0 } : null;
+  return nearestDimension(px, tokens.filter((t) => !pills.includes(t)));
+}
+
 function round(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -213,8 +254,9 @@ export interface ConformanceOptions {
 
 /**
  * Every rendered colour, radius and font size against the token set. A colour
- * matches within ΔE2000; a dimension matches on the pixel value. Off-token
- * values carry the nearest token and how far it is, worst offenders first.
+ * matches within ΔE2000; a dimension matches on the pixel value, and a pill
+ * matches any pill token. Off-token values carry the nearest token when one is
+ * close enough to replace them with, worst offenders first.
  */
 export function checkConformance(result: BrandingResult, tokens: DesignToken[], options: ConformanceOptions = {}): ConformanceReport {
   const byKind = (kind: TokenKind) => tokens.filter((t) => t.kind === kind);
@@ -235,10 +277,11 @@ export function checkConformance(result: BrandingResult, tokens: DesignToken[], 
     const near = nearestColor(r.value, colorTokens);
     if (near && near.distance <= maxDeltaE) continue;
     categories.color.offToken++;
+    const suggest = near && near.distance <= Math.max(SUGGEST_DELTA_E, maxDeltaE) ? near : null;
     offToken.push({
       category: 'color', value: r.value, count: r.count,
-      nearest: near ? { name: near.token.name, value: String(near.token.value) } : null,
-      distance: near ? round(near.distance) : null,
+      nearest: suggest ? { name: suggest.token.name, value: String(suggest.token.value) } : null,
+      distance: suggest ? round(suggest.distance) : null,
     });
   }
 
@@ -249,13 +292,15 @@ export function checkConformance(result: BrandingResult, tokens: DesignToken[], 
   for (const [category, rows] of dimensionRows) {
     for (const r of rows) {
       categories[category].checked++;
-      const near = nearestDimension(Number.parseFloat(r.value), kindTokens[category]);
+      const px = Number.parseFloat(r.value);
+      const near = (category === 'radius' ? nearestRadius : nearestDimension)(px, kindTokens[category]);
       if (near && near.distance === 0) continue;
       categories[category].offToken++;
+      const suggest = near && closeEnough(px, near) ? near : null;
       offToken.push({
         category, value: r.value, count: r.count,
-        nearest: near ? { name: near.token.name, value: `${near.token.value}px` } : null,
-        distance: near ? round(near.distance) : null,
+        nearest: suggest ? { name: suggest.token.name, value: `${suggest.token.value}px` } : null,
+        distance: suggest ? round(suggest.distance) : null,
       });
     }
   }

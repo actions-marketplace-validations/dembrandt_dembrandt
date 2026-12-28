@@ -20,7 +20,7 @@ dembrandt dembrandt.com --no-sandbox    # Disable Chromium sandbox (required for
 dembrandt dembrandt.com --key dmb_···  # Push snapshot to your Dembrandt account; auto-scored against the previous snapshot for that domain
                                        # DEMBRANDT_API_URL env var overrides the upload endpoint (default: https://www.dembrandt.com)
 dembrandt dembrandt.com --browser=firefox # Use Firefox instead of Chromium (better for Cloudflare bypass)
-dembrandt dembrandt.com --wcag          # WCAG 2.1 contrast analysis, real DOM pairs, AA/AAA grades
+dembrandt dembrandt.com --wcag          # WCAG 2.2 contrast analysis, real DOM pairs, AA/AAA grades
 dembrandt dembrandt.com --stealth       # Opt-in anti-detection: navigator spoofing + human mouse simulation (use only when authorized)
 dembrandt dembrandt.com --locale fi-FI --timezone Europe/Helsinki # Browser fingerprint: locale and timezone
 dembrandt dembrandt.com --user-agent "Mozilla/5.0 ..."           # Custom user agent string
@@ -100,6 +100,12 @@ Skip the bundled browser entirely and drive an already-running Chromium over the
 BROWSER_CDP_ENDPOINT=http://localhost:9222 dembrandt dembrandt.com --browser chromium
 ```
 
+A hosted browser service usually issues a complete `wss://` URL with credentials in it. Pass it as is, from a variable so it stays out of shell history; error messages show `<BROWSER_CDP_ENDPOINT>` in its place:
+
+```bash
+BROWSER_CDP_ENDPOINT="$HOSTED_CDP_URL" dembrandt dembrandt.com --browser chromium
+```
+
 CDP is supported only with `--browser chromium`.
 
 ## W3C Design Tokens (DTCG) Format
@@ -165,7 +171,10 @@ dembrandt dembrandt.com --shadcn
 
 Writes the `:root` block and the `@theme inline` mapping shadcn needs under
 Tailwind v4. Values are oklch, which is what shadcn's own theme uses; a
-translucent value is kept as authored, because the alpha is the token.
+translucent value is written as the colour it shows on the page background,
+because theme editors drop the alpha; it keeps its alpha when the file has no
+background. Background and text are both left out when
+the text could not be read on that background, and `--radius` is never a pill.
 
 A slot is written only when the page supplied it. Anything not observed is
 listed in the file header and left to shadcn's default, so a theme is never
@@ -184,9 +193,19 @@ Use `--wcag` to check accessibility contrast ratios across the page. Unlike pale
 dembrandt dembrandt.com --wcag
 ```
 
-Returns every text/background pair with contrast ratio and WCAG 2.1 grade (AA, AA-Large, AAA, or fail), sorted by how often each pair appears. Results are shown in terminal and included in JSON output as `wcag`.
+Returns every text/background pair with contrast ratio and WCAG 2.2 grade (AA, AA-Large, AAA, or fail), sorted by how often each pair appears. Results are shown in terminal and included in JSON output as `wcag`.
 
 Also captures **interactive state contrast**: dembrandt simulates hover, focus, and disabled states on buttons, links, and inputs and checks contrast on each state. State pairs are tagged `[hover]`, `[focus]`, or `[disabled]` in output so you can catch contrast failures that only appear on interaction.
+
+## Component States
+
+Every run hovers one real button, input, link and badge of each kind it found, and puts focus and press styles on the buttons and links. Nothing is clicked. The change is stored under `states` in `components`, next to `default`:
+
+```json
+{ "text": "Buy", "states": { "default": { "backgroundColor": "rgb(0, 0, 255)" }, "hover": { "backgroundColor": "rgb(0, 0, 153)" }, "focus": { "outline": "rgb(255, 153, 0) solid 3px" }, "active": null } }
+```
+
+A state holds only what changes. `null` means that nothing changed on the elements tried, up to three per entry, and for `active` that a press looks like the hover. A missing state was not measured: the element was covered or kept changing by itself, the 10 seconds for this step ran out, or the entry is from the dark theme. `active` needs Chromium. `disabled: true` marks a look found only on disabled buttons or inputs.
 
 ## Motion Tokens
 
@@ -203,15 +222,6 @@ Returns:
 - **Hover interaction deltas**: which properties animate on hover (transform, opacity, background, color) and the pattern (scale-up, fade-in, color-shift, slide-y)
 
 Motion data is included in JSON output as `motion` and printed in terminal under a dedicated Motion section.
-
-## ML-powered brand color detection (experimental)
-
-```bash
-dembrandt dembrandt.com --ai
-#   ⚡ ML primary → #533afd (score 0.93 · 68% acc)
-```
-
-Replaces the heuristic with a trained model, 2× more accurate (68% vs 32%). Requires the optional `onnxruntime-node` dep (`npm install onnxruntime-node`). Without the flag nothing changes.
 
 ## Brand Guide PDF
 

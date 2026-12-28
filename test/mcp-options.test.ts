@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   SITEMAP_DEFAULT_PAGES,
   additionalPages,
+  cookieFilePolicyError,
+  crawledPageOptions,
   discoveryBudget,
   extractOptions,
   isMultiPage,
@@ -58,6 +60,11 @@ test('extractOptions omits auth fields entirely when unset, so no empty header i
   assert.ok(!('basicAuth' in opts));
   assert.ok(!('header' in opts));
   assert.ok(!('userAgent' in opts));
+});
+
+test('extractOptions asks for the page structure only when the request does', () => {
+  assert.ok(!('dom' in extractOptions({}, '1.0.0')));
+  assert.equal(extractOptions({ dom: true }, '1.0.0').dom, true);
 });
 
 test('extractOptions forwards auth fields when set', () => {
@@ -193,4 +200,20 @@ test('the sitemap fallback is not re-fetched when both URLs are the same', async
   const fetchSitemap = async () => { calls += 1; return []; };
   assert.deepEqual(await additionalPages(home(), 'https://example.com/', { sitemap: true }, fetchSitemap), []);
   assert.equal(calls, 1);
+});
+
+test('crawled pages never read the page structure, only the requested page does', () => {
+  const req: ExtractionRequest = { dom: true, cookie: 'a=b' };
+  assert.equal(extractOptions(req, '1.0.0').dom, true);
+  const crawled = crawledPageOptions(req, '1.0.0', 'https://example.com/');
+  assert.equal('dom' in crawled, false);
+  assert.equal(crawled.cookie, 'a=b');
+  assert.equal(crawled.authUrl, 'https://example.com/');
+});
+
+test('cookieFile is refused unless the server config opts in', () => {
+  assert.match(cookieFilePolicyError({ cookieFile: '/etc/passwd' }, {}) ?? '', /DEMBRANDT_MCP_ALLOW_COOKIE_FILE=1/);
+  assert.equal(cookieFilePolicyError({ cookieFile: 's.json' }, { DEMBRANDT_MCP_ALLOW_COOKIE_FILE: '1' }), null);
+  assert.equal(cookieFilePolicyError({ cookieFile: 's.json' }, { DEMBRANDT_MCP_ALLOW_COOKIE_FILE: 'true' }) === null, false);
+  assert.equal(cookieFilePolicyError({ cookie: 'a=b' }, {}), null);
 });

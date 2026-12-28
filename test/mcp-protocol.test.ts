@@ -2,8 +2,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 /**
  * The server file itself: tool declarations, the zod schemas they compile to,
@@ -21,6 +21,7 @@ interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: { type: string; properties?: Record<string, unknown>; required?: string[] };
+  annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean };
 }
 
 interface ToolCallResult {
@@ -58,7 +59,7 @@ test('every tool compiles to a valid schema', () => {
   // zod 4 rejects some zod 3 spellings at schema-build time, and the failure
   // takes down tools/list for every tool at once: one bad parameter breaks the
   // whole server, which is how #158 shipped a compute_drift nobody could call.
-  assert.equal(tools.length, 21, `the tool set changed: ${tools.map(t => t.name).join(', ')}`);
+  assert.equal(tools.length, 23, `the tool set changed: ${tools.map(t => t.name).join(', ')}`);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', `${tool.name} has no object schema`);
     assert.ok(tool.description.length > 40, `${tool.name} needs a usable description`);
@@ -67,7 +68,7 @@ test('every tool compiles to a valid schema', () => {
 
 test('extraction tools expose the crawl and auth surface', () => {
   const extraction = ['get_design_tokens', 'get_color_palette', 'get_typography',
-    'get_component_styles', 'get_surfaces', 'get_spacing', 'get_brand_identity'];
+    'get_component_styles', 'get_surfaces', 'get_spacing', 'get_brand_identity', 'get_page_structure'];
   for (const name of extraction) {
     const tool = tools.find(t => t.name === name);
     assert.ok(tool, `${name} is missing`);
@@ -91,6 +92,42 @@ test('pure tools accept a job_id in place of an inline extraction', () => {
   const drift = tools.find(t => t.name === 'compute_drift');
   const driftProps = Object.keys(drift?.inputSchema.properties ?? {});
   assert.ok(driftProps.includes('baselineJobId') && driftProps.includes('candidateJobId'));
+});
+
+test('the server tells an agent to open a page once and reuse the job', () => {
+  assert.match(client.getInstructions() ?? '', /open each page once/);
+});
+
+test('every tool says whether it only reads, and whether it reaches the web', () => {
+  for (const tool of tools) {
+    const reachesWeb = 'url' in (tool.inputSchema.properties ?? {});
+    assert.equal(tool.annotations?.readOnlyHint, tool.name !== 'cancel_job', `${tool.name} readOnlyHint`);
+    assert.equal(tool.annotations?.openWorldHint, reachesWeb, `${tool.name} openWorldHint`);
+  }
+});
+
+test('an extraction tool takes a url or a job_id and names both when given neither', async () => {
+  const missing = await call('get_typography', {});
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /url.*job_id/);
+  const unknown = await call('get_typography', { job_id: 'job_nope' });
+  assert.equal(unknown.isError, true);
+  assert.match(unknown.content[0].text, /No job found with id: job_nope/);
+});
+
+test('check_tokens names off-token values and refuses a file it cannot read tokens from', async () => {
+  const result = { url: 'https://x/', colors: { palette: [{ color: '#ff0000', normalized: '#ff0000', count: 3 }] } };
+  const tokens = { brand: { $type: 'color', $value: '#0000ff' } };
+  const report = JSON.parse((await call('check_tokens', { result, tokens })).content[0].text);
+  assert.equal(report.offToken[0].value, '#ff0000');
+  assert.equal(report.offToken[0].nearest, null, 'blue is no replacement for red');
+  const empty = await call('check_tokens', { result, tokens: { a: 1 } });
+  assert.equal(empty.isError, true);
+  assert.match(empty.content[0].text, /no colour or dimension tokens/);
+});
+
+test('compute_drift names its own parameter when an input is missing', async () => {
+  assert.match((await call('compute_drift', {})).content[0].text, /baseline or baselineJobId/);
 });
 
 test('an unknown job_id is a tool error, not a protocol error', async () => {
@@ -183,9 +220,25 @@ test('check_robots answers on an unreachable host instead of hanging', async () 
   assert.ok('allowed' in verdict, 'the caller needs a yes or no, not just a status');
 });
 
+test('check_robots takes a bare domain like the extraction tools do', async () => {
+  const res = await call('check_robots', { url: '127.0.0.1:1' });
+  assert.notEqual(res.isError, true, `check_robots errored: ${JSON.stringify(res)}`);
+  assert.equal(JSON.parse(res.content[0].text).robotsUrl, 'https://127.0.0.1:1/robots.txt');
+});
+
 test('job listing works before any job exists', async () => {
   const res = await call('list_jobs', {});
   assert.deepEqual(JSON.parse(res.content[0].text), { jobs: [] });
+});
+
+test('cookieFile is refused before any job is queued', async () => {
+  for (const sync of [false, true]) {
+    const res = await call('get_motion', { url: 'https://example.com/', cookieFile: '/etc/passwd', sync });
+    assert.equal(res.isError, true, JSON.stringify(res));
+    assert.match(res.content[0].text, /DEMBRANDT_MCP_ALLOW_COOKIE_FILE=1/);
+  }
+  assert.doesNotMatch((await call('list_jobs', {})).content[0].text, /example\.com/);
+});
 
 test('an extraction tool queues instead of blocking, and the job can be cancelled', async () => {
   const queued = await call('get_motion', { url: 'https://example.com/' });
@@ -198,8 +251,6 @@ test('an extraction tool queues instead of blocking, and the job can be cancelle
   assert.notEqual(cancelled.isError, true);
   const after = await call('get_job_status', { job_id: jobId });
   assert.doesNotMatch(after.content[0].text, /"status":\s*"completed"/, 'a cancelled job must not complete');
-});
-
 });
 
 test('the process exits when its transport closes', async () => {

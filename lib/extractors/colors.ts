@@ -1,8 +1,10 @@
-import { convertColor } from '../colors.js';
+import { PAINTED } from './painted.js';
+import { contrastRatio, convertColor, deltaE, relativeLuminance } from '../colors.js';
 import type { CssVariable } from '../types.js';
 
-export async function extractColors(page) {
-  const result = await page.evaluate(() => {
+/** Reads the painted colours of the page, and with `withParts` also those inside the site's own web components. */
+export function readColors(page, withParts: boolean) {
+  return page.evaluate((withParts) => {
     const _canvas = document.createElement('canvas');
     _canvas.width = _canvas.height = 1;
     const _ctx = _canvas.getContext('2d');
@@ -165,7 +167,22 @@ export async function extractColors(page) {
     }
 
     const colorMap = new Map();
-    const occurrenceMap = new Map<string, { hex: string; paints: string; count: number; area: number }>();
+    const occurrenceMap = new Map<string, { hex: string; paints: string; slot: string; count: number; area: number }>();
+    const SLOT_ROLES: Record<string, string> = {
+      dialog: 'dialog', alertdialog: 'dialog', navigation: 'nav', banner: 'header',
+      contentinfo: 'footer', complementary: 'aside', main: 'main',
+    };
+    const SLOT_TAGS: Record<string, string> = { DIALOG: 'dialog', NAV: 'nav', HEADER: 'header', FOOTER: 'footer', ASIDE: 'aside', MAIN: 'main' };
+    const LANDMARK = 'dialog, nav, header, footer, aside, main, [role="dialog"], [role="alertdialog"], [role="navigation"], [role="banner"], [role="contentinfo"], [role="complementary"], [role="main"]';
+    const slotOf = (el: Element) => {
+      for (let n = el.closest(LANDMARK); n; n = n.parentElement?.closest(LANDMARK) ?? null) {
+        const role = SLOT_ROLES[n.getAttribute('role') || ''];
+        if (role) return role;
+        const sectioned = (n.tagName === 'HEADER' || n.tagName === 'FOOTER') && n.parentElement?.closest('article, aside, main, nav, section');
+        if (!sectioned) return SLOT_TAGS[n.tagName];
+      }
+      return 'body';
+    };
     const semanticColors: Record<string, string> = {};
     let primaryRule: string | null = null;
     const cssVariables: Record<string, { value: string; scope: 'root' | 'body' }> = {};
@@ -191,7 +208,7 @@ export async function extractColors(page) {
         prop.startsWith("--chakra-") || prop.startsWith("--mantine-") ||
         prop.startsWith("--ant-") || prop.startsWith("--bs-") ||
         prop.startsWith("--swiper-") || prop.startsWith("--rsbs-") ||
-        prop.startsWith("--toastify-")
+        prop.startsWith("--toastify-") || prop.startsWith("--cmplz")
       ) continue;
       if (prop.includes("--system-") || prop.includes("--default-")) continue;
       if (prop.includes("--cc-") && !domain.includes("cookie") && !domain.includes("consent")) continue;
@@ -242,8 +259,30 @@ export async function extractColors(page) {
       if (typeof n === 'string' && /^#[0-9a-f]{6}$/.test(n)) tokenNames.set(n, [...(tokenNames.get(n) || []), name]);
     }
     const tokenHexes = new Set(tokenNames.keys());
+    const forData = (hex) => tokenHexes.has(hex) && tokenNames.get(hex).every((name) => /(^|-)(charts?|syntax|diff|graph|series)(-|$)/i.test(name));
 
-    const elements = document.querySelectorAll("*");
+    const rootOf = (el: Element): ShadowRoot | null => {
+      try { return el.localName.includes('-') && el.shadowRoot instanceof ShadowRoot ? el.shadowRoot : null; } catch { return null; }
+    };
+    const NOT_SITE = ['cookie', 'consent', 'gdpr', 'privacy', 'usercentrics', 'trustarc', 'truste', 'didomi', 'onetrust', 'chat', 'messenger', 'captcha', 'feedback', 'survey']
+      .flatMap((word) => [`[class*="${word}" i]:not(html, body)`, `[id*="${word}" i]:not(html, body)`]).join();
+    const notSite = (el: Element) => !!el.closest(NOT_SITE) || /cookie|consent|gdpr|privacy|usercentrics|didomi|chat|messenger|captcha|feedback|survey|^cmp-/.test(el.localName);
+    const hosts = new Map<Element, ShadowRoot>();
+    const enter = (root: Document | ShadowRoot) => root.querySelectorAll('*').forEach((el) => {
+      const inner = rootOf(el);
+      if (!inner || hosts.has(el) || notSite(el)) return;
+      hosts.set(el, inner);
+      enter(inner);
+    });
+    enter(document);
+    // A design system brings many components under one prefix. A widget from elsewhere brings one or two.
+    const family = (el: Element) => el.localName.split('-')[0];
+    const kinds = new Map<string, Set<string>>();
+    for (const el of hosts.keys()) kinds.set(family(el), (kinds.get(family(el)) ?? new Set()).add(el.localName));
+    const parts = [...hosts].filter(([el]) => kinds.get(family(el))!.size >= 3).flatMap(([, root]) => [...root.querySelectorAll('*')]);
+
+    const pageElements = [...document.querySelectorAll('*')];
+    const elements = withParts ? pageElements.concat(parts) : pageElements;
     const totalElements = elements.length;
     const ctaPrimaryMap = new Map(); // normalized hex → original color for CTA backgrounds
     // Black and white CTA fills never compete with a chromatic candidate.
@@ -274,6 +313,48 @@ export async function extractColors(page) {
 
     const colorLiteralRe = /^(#[0-9a-f]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|(?:oklch|oklab|lch|lab|hwb)\([^)]*\))$/i;
 
+    const BUTTON_BOX = { minHeight: 28, maxHeight: 80, minWidth: 64, maxWidth: 480 };
+
+    function isOpaque(color: string) {
+      return !!color && color !== 'rgba(0, 0, 0, 0)' && color !== 'transparent' && colorAlpha(color) >= 0.7;
+    }
+
+    function isButtonBox(el: Element, rect: DOMRect) {
+      return (el.tagName === 'A' || el.getAttribute('role') === 'button') && (el.textContent || '').trim() !== '' &&
+        rect.height >= BUTTON_BOX.minHeight && rect.height <= BUTTON_BOX.maxHeight &&
+        rect.width >= BUTTON_BOX.minWidth && rect.width <= BUTTON_BOX.maxWidth;
+    }
+
+    function pseudoFill(el: Element): string | undefined {
+      return ['::before', '::after'].map((p) => toLegacy(getComputedStyle(el, p).backgroundColor)).find(isOpaque);
+    }
+
+    // Boxes of one size in many different fills are a chart of colours, wherever each one sits in the tree.
+    // No colour stands out in a chart. Links and buttons are used, not shown.
+    const pressed = (el: Element) => !!el.closest('a, button, [role="button"]') || /(^|\s)([Bb]tn|[Bb]utton|[Cc]ta|BTN|BUTTON|CTA)(?![a-z])/.test(el.getAttribute('class') ?? '');
+    const boxKey = (el: Element, rect: DOMRect) => `${el.tagName} ${Math.round(rect.width)} ${Math.round(rect.height)}`;
+    const boxFills = new Map<string, Map<string, number>>();
+    for (const el of elements) {
+      const fill = getComputedStyle(el).backgroundColor;
+      if (!isOpaque(toLegacy(fill)) || pressed(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      const fills = boxFills.get(boxKey(el, rect)) ?? new Map<string, number>();
+      boxFills.set(boxKey(el, rect), fills.set(fill, (fills.get(fill) ?? 0) + 1));
+    }
+    const charts = new Set([...boxFills].filter(([, fills]) => {
+      const uses = [...fills.values()];
+      const count = uses.reduce((sum, n) => sum + n, 0);
+      return uses.length >= 10 && uses.length * 3 >= count && Math.max(...uses) <= Math.max(2, count * 0.15);
+    }).map(([key]) => key));
+    const inColorChart = (el: Element, rect: DOMRect) => charts.size > 0 && charts.has(boxKey(el, rect)) && !pressed(el);
+
+    // A crowd of equal dots is one decoration: it weighs as one use when the primary is chosen.
+    const isCrowdDot = (el: Element, rect: DOMRect, fill: string) => rect.width <= 12 && rect.height <= 12 && !pressed(el) &&
+      (boxFills.get(boxKey(el, rect))?.get(fill) ?? 0) > 20;
+    const crowdDots = new Map<string, number>();
+    const weight = ({ normalized, count }: { normalized: string; count: number }) => count - Math.max(0, (crowdDots.get(normalized) ?? 0) - 1);
+
     // A palette being documented is not a palette being used. Swatch strips,
     // colour labels and code samples paint real pixels that carry no brand
     // intent, and any docs or style-guide page renders them.
@@ -283,7 +364,7 @@ export async function extractColors(page) {
       // a swatch label is never a wrapper.
       if (el.children.length === 0 && colorLiteralRe.test((el.textContent || '').trim())) return true;
 
-      if (rect.width > 200 || rect.height > 200 || !el.parentElement) return false;
+      if (rect.width > 200 || rect.height > 200 || !el.parentElement || el.parentElement.children.length > 300) return false;
 
       // A small solid block beside text that is nothing but a colour value is a
       // swatch wherever the two sit in the tree. The sibling run below only sees
@@ -318,7 +399,11 @@ export async function extractColors(page) {
       if (rect.width === 0 || rect.height === 0) return;
       if (isColorSample(el, rect)) return;
 
-      const bgColor = toLegacy(computed.backgroundColor);
+      // A skip link waits in a box of one pixel or outside the page.
+      const around = [el, el.parentElement, el.parentElement?.parentElement].filter((n) => n && /absolute|fixed/.test(getComputedStyle(n).position));
+      const outOfSight = around.some((n) => n.clientWidth === 1 && n.clientHeight === 1 && getComputedStyle(n).overflow !== 'visible') ||
+        around.length > 0 && el.matches('a[href^="#"]') && (rect.right + scrollX <= 0 || rect.bottom + scrollY <= 0);
+      const bgColor = outOfSight || inColorChart(el, rect) ? 'rgba(0, 0, 0, 0)' : toLegacy(computed.backgroundColor);
       // `color` inherits, so a wrapper that paints no text still reports one —
       // and for an unstyled <a> that is the browser's default link blue, which
       // then outranks the brand. Read the text colour only off elements that
@@ -329,10 +414,10 @@ export async function extractColors(page) {
       const textColor = paintsText ? toLegacy(computed.color) : "";
       // Same trap on the border: an unset border-color resolves to currentColor,
       // so every element reports one whether or not a border is drawn.
-      const hasBorder = [computed.borderTopWidth, computed.borderRightWidth,
-        computed.borderBottomWidth, computed.borderLeftWidth]
-        .some((w) => parseFloat(w) > 0);
-      const borderColor = hasBorder ? toLegacy(computed.borderColor) : "";
+      const borderColor = [...new Set([
+        [computed.borderTopWidth, computed.borderTopColor], [computed.borderRightWidth, computed.borderRightColor],
+        [computed.borderBottomWidth, computed.borderBottomColor], [computed.borderLeftWidth, computed.borderLeftColor],
+      ].filter(([w]) => parseFloat(w) > 0).map(([, color]) => toLegacy(color)))].join(" ");
 
       const context = (
         (el.getAttribute('class') || '') + " " + el.id + " " +
@@ -376,21 +461,23 @@ export async function extractColors(page) {
 
       const isStatus = statusContext.test(context);
 
-      const ctaShaped = (context.includes('button') || context.includes('btn') || context.includes('cta')) &&
-        bgColor && bgColor !== 'rgba(0, 0, 0, 0)' && bgColor !== 'transparent' && colorAlpha(bgColor) >= 0.7;
-      const isCta = ctaShaped &&
-        bgColor !== 'rgb(255, 255, 255)' && bgColor !== 'rgb(0, 0, 0)' && bgColor !== 'rgb(239, 239, 239)';
-      if (ctaShaped && (bgColor === 'rgb(0, 0, 0)' || bgColor === 'rgb(255, 255, 255)')) {
-        const n = normalizeColor(bgColor);
-        if (n) { const e = ctaNeutralMap.get(n) || { original: bgColor, count: 0 }; e.count++; ctaNeutralMap.set(n, e); }
+      const buttonBox = !outOfSight && isButtonBox(el, rect);
+      const ctaFill = isOpaque(bgColor) || !buttonBox ? bgColor : pseudoFill(el) ?? bgColor;
+      const ctaShaped = (context.includes('button') || context.includes('btn') || context.includes('cta') || buttonBox) &&
+        isOpaque(ctaFill);
+      const isCta = ctaShaped && !el.matches('a[aria-current]:not([aria-current="false"])') &&
+        ctaFill !== 'rgb(255, 255, 255)' && ctaFill !== 'rgb(0, 0, 0)' && ctaFill !== 'rgb(239, 239, 239)';
+      if (ctaShaped && (ctaFill === 'rgb(0, 0, 0)' || ctaFill === 'rgb(255, 255, 255)')) {
+        const n = normalizeColor(ctaFill);
+        if (n) { const e = ctaNeutralMap.get(n) || { original: ctaFill, count: 0 }; e.count++; ctaNeutralMap.set(n, e); }
       }
 
       if (isCta) {
         score = Math.max(score, 25);
         // CTA background is a strong primary signal — count occurrences
-        const ctaNorm = normalizeColor(bgColor);
+        const ctaNorm = normalizeColor(ctaFill);
         if (ctaNorm) {
-          const existing = ctaPrimaryMap.get(ctaNorm) || { original: bgColor, count: 0 };
+          const existing = ctaPrimaryMap.get(ctaNorm) || { original: ctaFill, count: 0 };
           existing.count++;
           ctaPrimaryMap.set(ctaNorm, existing);
         }
@@ -411,17 +498,22 @@ export async function extractColors(page) {
       }
 
       const paints: [string, string][] = [[bgColor, 'fill'], [textColor, 'text'], [borderColor, 'border']];
+      const slot = slotOf(el);
       for (const [value, paint] of paints) {
         for (const color of extractColorsFromValue(value)) {
           if (colorAlpha(color) < 0.3) continue;
           const hex = normalizeColor(color);
           if (typeof hex !== 'string') continue;
-          const key = hex + '|' + paint;
-          const row = occurrenceMap.get(key) || { hex, paints: paint, count: 0, area: 0 };
+          const key = hex + '|' + paint + '|' + slot;
+          const row = occurrenceMap.get(key) || { hex, paints: paint, slot, count: 0, area: 0 };
           row.count++;
           if (paint === 'fill') row.area += rect.width * rect.height;
           occurrenceMap.set(key, row);
         }
+      }
+      if (isOpaque(bgColor) && isCrowdDot(el, rect, computed.backgroundColor)) {
+        const dot = normalizeColor(bgColor);
+        crowdDots.set(dot, (crowdDots.get(dot) ?? 0) + 1);
       }
       const allColors = paints.flatMap(([value]) => extractColorsFromValue(value));
 
@@ -493,7 +585,7 @@ export async function extractColors(page) {
       }
     }
 
-    const threshold = Math.max(3, Math.floor(totalElements * 0.01));
+    const threshold = Math.max(3, Math.floor(pageElements.length * 0.01));
 
     // Mirror of classifyStructural (lib/extractors/color-heuristics.ts). Saturation
     // is computed once and reused. The high-usage branch now only fires for
@@ -609,14 +701,14 @@ export async function extractColors(page) {
     // Fallback: pick most chromatic non-gray palette color as primary
     if (!semanticColors.primary && perceptuallyDeduped.length > 0) {
       const best = perceptuallyDeduped
-        .filter(c => c.confidence !== 'low')
+        .filter(c => c.confidence !== 'low' && !(c.count < 10 && forData(c.normalized)))
         .map(c => ({ c, chroma: chroma(c.normalized), isToken: tokenHexes.has(c.normalized) }))
         .filter(({ chroma }) => chroma > 0.15)
         // Brand-token provenance is a bonus on top of prominence, not an
         // override: a declared token beats incidental colours, but a dominant
         // high-usage colour still wins over a barely-used token.
         .sort((a, b) =>
-          ((b.c.count + (b.isToken ? 20 : 0)) - (a.c.count + (a.isToken ? 20 : 0)))
+          ((weight(b.c) + (b.isToken ? 20 : 0)) - (weight(a.c) + (a.isToken ? 20 : 0)))
           || (b.chroma - a.chroma))[0];
       if (best) { semanticColors.primary = best.c.color; primaryRule = best.isToken ? 'token' : 'chromatic'; }
     }
@@ -639,13 +731,21 @@ export async function extractColors(page) {
         // high-confidence chromatic accent is not enough; that would demote a
         // deliberately neutral brand identity for an incidental accent.
         const chromatic = perceptuallyDeduped
-          .map((c) => ({ c, ch: chroma(c.normalized), isToken: tokenHexes.has(c.normalized), isCta: ctaPrimaryMap.has(c.normalized) }))
+          .map((c) => ({ c, ch: chroma(c.normalized), isToken: tokenHexes.has(c.normalized) && !forData(c.normalized), isCta: ctaPrimaryMap.has(c.normalized) }))
           .filter((x) => x.ch > 0.25 && (x.isToken || x.isCta))
           .sort((a, b) =>
-            ((b.c.count + (b.isToken ? 20 : 0) + (b.isCta ? 20 : 0)) - (a.c.count + (a.isToken ? 20 : 0) + (a.isCta ? 20 : 0)))
+            ((weight(b.c) + (b.isToken ? 20 : 0) + (b.isCta ? 20 : 0)) - (weight(a.c) + (a.isToken ? 20 : 0) + (a.isCta ? 20 : 0)))
             || (b.ch - a.ch))[0];
         if (chromatic) { semanticColors.primary = chromatic.c.color; primaryRule = chromatic.isToken ? 'neutral-rescue-token' : 'neutral-rescue-cta'; }
       }
+    }
+
+    // A pale grey fill on a light page is the quiet button, not the main one.
+    const black = ctaNeutralMap.get('#000000');
+    const lightPage = /^#[d-f].[d-f].[d-f].$/.test(normalizeColor(semanticColors.background) ?? '');
+    if (lightPage && primaryRule === 'cta' && black?.count >= 2 && /^#[ef].[ef].[ef].$/.test(normalizeColor(semanticColors.primary) ?? '') && chroma(normalizeColor(semanticColors.primary)) < 0.05) {
+      semanticColors.primary = black.original;
+      primaryRule = 'monochrome-cta';
     }
 
     const PRIMARY_REASONS: Record<string, string> = {
@@ -719,11 +819,23 @@ export async function extractColors(page) {
 
     const occurrences = Array.from(occurrenceMap.values())
       .filter((o) => /^#[0-9a-f]{6}$/i.test(o.hex))
-      .map((o) => ({ hex: o.hex, paints: o.paints, slot: null, count: o.count, area: Math.round(o.area), cssVar: tokenNames.get(o.hex)?.[0] ?? null, state: null }))
-      .sort((a, b) => b.count - a.count || a.hex.localeCompare(b.hex) || a.paints.localeCompare(b.paints));
+      .map((o) => ({ hex: o.hex, paints: o.paints, slot: o.slot, count: o.count, area: Math.round(o.area), cssVar: tokenNames.get(o.hex)?.[0] ?? null, state: null }))
+      .sort((a, b) => b.count - a.count || a.hex.localeCompare(b.hex) || a.paints.localeCompare(b.paints) || a.slot.localeCompare(b.slot));
 
-    return { semantic: semanticColors, semanticEvidence, palette: perceptuallyDeduped, cssVariables, detected, occurrences, _raw: rawColors };
-  });
+    return { semantic: semanticColors, semanticEvidence, palette: perceptuallyDeduped, cssVariables, detected, occurrences, _raw: rawColors, hasParts: parts.length > 0 };
+  }, withParts);
+}
+
+/** The page alone decides the roles. Its components only add the colours it lacks. */
+export async function extractColors(page) {
+  const { hasParts, ...result } = await readColors(page, false);
+  const whole = hasParts ? await readColors(page, true).catch(() => null) : null;
+  if (whole) {
+    const added = whole.palette.filter((entry) => !result.palette.some((known) => deltaE(known.normalized, entry.normalized) < 15));
+    result.palette.push(...added.map(({ tokens: _tokens, ...entry }) => ({ ...entry, sources: ['web component'] })));
+    result.detected = whole.detected;
+    result.occurrences = whole.occurrences;
+  }
 
   if (result && result.palette) {
     result.palette = result.palette.map((colorItem) => {
@@ -732,34 +844,21 @@ export async function extractColors(page) {
       return colorItem;
     });
 
-    // Cluster alpha/lightness variants of the same hue under one token
-    // e.g. rgba(99,91,255,0.1) is a variant of #635bff, not a separate brand color
-    const primaryHex = result.semantic?.primary
-      ? hexToRgb(toOpaque(result.semantic.primary)) : null;
-
     result.palette = result.palette.map((colorItem) => {
       const hex = colorItem.normalized || colorItem.color;
       const confidence = capConfidenceByUsage(colorItem.confidence, colorItem.count);
       const role = colorRole(hex, { ...colorItem, confidence });
       const onColor = bestOnColor(hex);
       const hover = hoverVariant(hex);
-      // Mark alpha/lightness variants of primary
-      let variantOf = null;
-      if (primaryHex && role !== 'surface') {
-        const rgb = hexToRgb(hex);
-        if (rgb && isSameHueFamily(rgb, primaryHex)) {
-          variantOf = 'primary';
-        }
-      }
       return {
         ...colorItem,
         confidence,
         role,
         onColor,
         hover,
-        ...(variantOf ? { variantOf } : {}),
       };
     });
+    result.palette = markVariants(result.palette, result.semantic?.primary ? toOpaque(result.semantic.primary) : null);
   }
 
   if (result && result.cssVariables) {
@@ -807,32 +906,16 @@ function hexToRgb(hex) {
   return { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) };
 }
 
-function relativeLuminance({ r, g, b }) {
-  const lin = c => { c /= 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
-  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-}
-
-function contrastRatio(hex1, hex2) {
-  const rgb1 = hexToRgb(hex1);
-  const rgb2 = hexToRgb(hex2);
-  if (!rgb1 || !rgb2) return 1;
-  const l1 = relativeLuminance(rgb1);
-  const l2 = relativeLuminance(rgb2);
-  const lighter = Math.max(l1, l2);
-  const darker = Math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-
 function bestOnColor(hex) {
-  const onWhite = contrastRatio(hex, '#ffffff');
-  const onBlack = contrastRatio(hex, '#000000');
+  const onWhite = contrastRatio(hex, '#ffffff') ?? 1;
+  const onBlack = contrastRatio(hex, '#000000') ?? 1;
   return onWhite >= onBlack ? '#ffffff' : '#000000';
 }
 
 function colorRole(hex, colorItem) {
   const rgb = hexToRgb(hex);
   if (!rgb) return 'unknown';
-  const lum = relativeLuminance(rgb);
+  const lum = relativeLuminance(hex);
   // Surface: near-pure white or black only
   if (lum > 0.9 || lum < 0.005) return 'surface';
   // Neutral: low HSL saturation (grays, off-whites, taupes)
@@ -848,7 +931,7 @@ function colorRole(hex, colorItem) {
 function hoverVariant(hex) {
   const rgb = hexToRgb(hex);
   if (!rgb) return null;
-  const lum = relativeLuminance(rgb);
+  const lum = relativeLuminance(hex);
   // Lighten dark colors, darken light ones — always move toward better contrast
   const factor = lum < 0.18 ? 1.2 : 0.85;
   const clamp = v => Math.min(255, Math.max(0, Math.round(v)));
@@ -864,6 +947,16 @@ function toOpaque(color) {
   const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
   if (!m) return null;
   return `#${(+m[1]).toString(16).padStart(2,'0')}${(+m[2]).toString(16).padStart(2,'0')}${(+m[3]).toString(16).padStart(2,'0')}`;
+}
+
+/** Marks alpha and lightness variants of the primary: rgba(99,91,255,0.1) is a variant of #635bff, not another brand colour. */
+export function markVariants<T extends { normalized?: string; color: string; role?: string }>(palette: T[], primary: string | null): (T & { variantOf?: string })[] {
+  const anchor = primary ? hexToRgb(primary) : null;
+  return palette.map((entry) => {
+    const { variantOf: _old, ...rest } = entry as T & { variantOf?: string };
+    const rgb = anchor && entry.role !== 'surface' ? hexToRgb(entry.normalized || entry.color) : null;
+    return (rgb && isSameHueFamily(rgb, anchor) ? { ...rest, variantOf: 'primary' } : rest) as T & { variantOf?: string };
+  });
 }
 
 function isSameHueFamily(rgb, primaryRgb, threshold = 30) {
@@ -891,10 +984,11 @@ function isSameHueFamily(rgb, primaryRgb, threshold = 30) {
   return Math.min(diff, 360 - diff) < threshold;
 }
 
-export async function extractWcagPairs(page) {
+export async function extractWcagPairs(page, onSkipped: (texts: number) => void = () => {}) {
   let rawPairs = [];
   try {
-    rawPairs = await page.evaluate(() => {
+    const read = await page.evaluate((painted) => {
+      const paintedImage = new Function(`${painted}; return paintedImage;`)();
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 1;
       const ctx = canvas.getContext('2d');
@@ -927,39 +1021,29 @@ export async function extractWcagPairs(page) {
         return `#${c(r)}${c(g)}${c(b)}`;
       }
 
-      // Alpha-composite background layers front-to-back over an assumed-white
-      // canvas. Pure array math, no DOM, so it's unit-testable on its own.
-      function compositeBackgroundLayers(layers) {
-        let rAcc = 0, gAcc = 0, bAcc = 0, alphaRem = 1;
-        for (const rgba of layers) {
-          if (alphaRem <= 0.001) break;
-          if (!rgba || rgba.a <= 0.001) continue;
-          rAcc += rgba.r * rgba.a * alphaRem;
-          gAcc += rgba.g * rgba.a * alphaRem;
-          bAcc += rgba.b * rgba.a * alphaRem;
-          alphaRem *= (1 - rgba.a);
-        }
-        if (alphaRem > 0.001) {
-          rAcc += 255 * alphaRem;
-          gAcc += 255 * alphaRem;
-          bAcc += 255 * alphaRem;
-        }
-        return { r: rAcc, g: gAcc, b: bAcc };
-      }
+      const blend = (over, under) => ({ r: over.r * over.a + under.r * (1 - over.a), g: over.g * over.a + under.g * (1 - over.a), b: over.b * over.a + under.b * (1 - over.a), a: 1 });
+      const light = ({ r, g, b }) => [r, g, b].reduce((sum, v, i) => sum + [0.2126, 0.7152, 0.0722][i] * (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4), 0);
+      const against = (x, y) => (Math.max(light(x), light(y)) + 0.05) / (Math.min(light(x), light(y)) + 0.05);
 
-      // Walk the ancestor chain, defaulting to white if nothing opaque is found.
-      function effectiveBackground(el) {
-        const layers = [];
-        let node = el;
-        let alphaRem = 1;
-        while (node && node.tagName !== 'HTML' && alphaRem > 0.001) {
-          try {
-            const rgba = parseRgba(getComputedStyle(node).backgroundColor);
-            if (rgba && rgba.a > 0.001) { layers.push(rgba); alphaRem *= (1 - rgba.a); }
-          } catch { /* skip stale node */ }
-          node = node.parentElement;
-        }
-        return compositeBackgroundLayers(layers);
+      // The darkest and the lightest color behind the element: one color on a flat surface, white when nothing is painted,
+      // null on a picture or a gradient too wide to grade.
+      const known = new Map();
+      function backgroundsOf(node) {
+        if (!node || node.tagName === 'HTML') return [{ r: 255, g: 255, b: 255, a: 1 }];
+        if (!known.has(node)) known.set(node, readBackgrounds(node));
+        return known.get(node);
+      }
+      function readBackgrounds(node) {
+        const fill = parseRgba(getComputedStyle(node).backgroundColor);
+        const over = paintedImage(node);
+        if (over && !over.stops) return over.tiled && fill?.a >= 0.999 ? [fill] : null;
+        const below = fill?.a >= 0.999 ? [fill] : backgroundsOf(node.parentElement)?.map((under) => fill?.a > 0.001 ? blend(fill, under) : under);
+        if (!over || !below) return below ?? null;
+        const mixed = below.flatMap((under) => over.stops.map(parseRgba).filter(Boolean).map((stop) => blend(stop, under)));
+        if (!mixed.length) return below;
+        if (['r', 'g', 'b'].some((k) => Math.max(...mixed.map((c) => c[k])) - Math.min(...mixed.map((c) => c[k])) > 96)) return null;
+        mixed.sort((x, y) => light(x) - light(y));
+        return [mixed[0], mixed[mixed.length - 1]];
       }
 
       // "logo" as a whole word: [class*=logo] alone also matches "logout".
@@ -983,30 +1067,30 @@ export async function extractWcagPairs(page) {
 
       const seen = new Map();
       let checked = 0;
-      const els = document.querySelectorAll('p, h1, h2, h3, h4, h5, h6, a, button, label, span, li, td, th, [role="button"]');
-
-      for (const el of els) {
+      let skipped = 0;
+      for (const el of document.querySelectorAll('body *:not(script, style, noscript, template, option, canvas, video, audio, iframe, object, svg *)')) {
+        if (!hasOwnText(el)) continue;
         if (checked++ > 1500) break;
         try {
           const s = getComputedStyle(el);
           if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') continue;
           const rect = el.getBoundingClientRect();
-          if (rect.width === 0 || rect.height === 0) continue;
-          if (!hasOwnText(el) || isExempt(el)) continue;
+          if (rect.width === 0 || rect.height === 0 || rect.right <= 0 || rect.bottom + scrollY <= 0) continue;
+          if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+          if (isExempt(el)) continue;
           const fgRgba = parseRgba(s.color);
           if (!fgRgba || fgRgba.a < 0.1) continue;
-          const bgRgb = effectiveBackground(el);
-          // Text with alpha composites over the background too.
-          const effR = fgRgba.a >= 0.999 ? fgRgba.r : fgRgba.r * fgRgba.a + bgRgb.r * (1 - fgRgba.a);
-          const effG = fgRgba.a >= 0.999 ? fgRgba.g : fgRgba.g * fgRgba.a + bgRgb.g * (1 - fgRgba.a);
-          const effB = fgRgba.a >= 0.999 ? fgRgba.b : fgRgba.b * fgRgba.a + bgRgb.b * (1 - fgRgba.a);
-          const fg = toHexFromRgb(effR, effG, effB);
+          const behind = backgroundsOf(el);
+          if (!behind) { skipped++; continue; }
+          const [worst] = behind.map((under) => ({ under, text: blend(fgRgba, under) })).sort((x, y) => against(x.text, x.under) - against(y.text, y.under));
+          const bgRgb = worst.under;
+          const fg = toHexFromRgb(worst.text.r, worst.text.g, worst.text.b);
           const bg = toHexFromRgb(bgRgb.r, bgRgb.g, bgRgb.b);
           if (fg === bg) continue;
           const parsedSize = parseFloat(s.fontSize);
           const fontSize = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 16;
           const weight = parseInt(s.fontWeight, 10) || 400;
-          const key = [fg, bg].sort().join('/') + '|' + fontSize + '|' + weight;
+          const key = fg + '/' + bg + '|' + fontSize + '|' + weight;
           const entry = seen.get(key);
           if (!entry) {
             seen.set(key, { fg, bg, count: 1, fontSize, fontWeight: weight });
@@ -1016,13 +1100,15 @@ export async function extractWcagPairs(page) {
         } catch { /* skip any element that throws */ }
       }
 
-      return Array.from(seen.values()).sort((a, b) => b.count - a.count).slice(0, 200);
-    });
+      return { found: Array.from(seen.values()).sort((a, b) => b.count - a.count).slice(0, 200), skipped };
+    }, PAINTED);
+    rawPairs = read.found;
+    onSkipped(Number(read.skipped) || 0);
   } catch {
     return [];
   }
 
-  const { relativeLuminance, wcagVerdict, isLargeScale } = await import('../colors.js');
+  const { gradeContrast, isLargeScale } = await import('../colors.js');
 
   const byPair = new Map();
   for (const { fg, bg, count, fontSize, fontWeight } of rawPairs) {
@@ -1030,9 +1116,11 @@ export async function extractWcagPairs(page) {
     const key = [fg, bg].sort().join('/') + (large === undefined ? '' : large ? '/lg' : '/sm');
     const entry = byPair.get(key);
     if (!entry) {
-      byPair.set(key, { fg, bg, count, fontSize, fontWeight, large });
+      byPair.set(key, { fg, bg, count, fontSize, fontWeight, large, ways: { [fg]: count } });
     } else {
       entry.count += count;
+      entry.ways[fg] = (entry.ways[fg] ?? 0) + count;
+      if (entry.ways[fg] > entry.ways[entry.fg]) Object.assign(entry, { fg, bg });
       // Report the smallest occurrence: it is the one closest to failing.
       if (fontSize != null && (entry.fontSize == null || fontSize < entry.fontSize)) {
         entry.fontSize = fontSize;
@@ -1044,16 +1132,12 @@ export async function extractWcagPairs(page) {
   const pairs = [];
   for (const { fg, bg, count, fontSize, fontWeight, large } of byPair.values()) {
     try {
-      const l1 = relativeLuminance(fg);
-      const l2 = relativeLuminance(bg);
-      if (l1 === null || l2 === null) continue;
-      const lighter = Math.max(l1, l2);
-      const darker = Math.min(l1, l2);
-      const ratio = Math.round((lighter + 0.05) / (darker + 0.05) * 100) / 100;
+      const graded = gradeContrast(fg, bg, large);
+      if (!graded) continue;
+      const { ratio, ...grades } = graded;
       pairs.push({
         fg, bg, ratio, count,
-        aa: ratio >= 4.5, aaLarge: ratio >= 3, aaa: ratio >= 7,
-        ...wcagVerdict(ratio, large),
+        ...grades,
         fontSize: fontSize === undefined ? undefined : Math.round(fontSize * 10) / 10,
         fontWeight,
       });

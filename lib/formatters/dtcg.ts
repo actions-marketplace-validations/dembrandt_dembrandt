@@ -4,6 +4,8 @@
  * Spec: https://www.designtokens.org/TR/2025.10/format/
  */
 
+import { mostUsed, uniformRadius } from './tailwind.js';
+import { parseCssColor, serializeHex } from '../color-parse.js';
 import { parseShadow } from '../shadow-parse.js';
 import { buildDembrandtProvenance, EXTENSION_KEY } from '../version.js';
 import type { BrandingResult } from '../types.js';
@@ -15,119 +17,26 @@ interface DtcgColorValue {
   alpha?: number;
 }
 
+const thousandth = (n: number) => Math.round(n * 1000) / 1000;
+
 /**
- * Convert color value to DTCG color format
+ * Convert a CSS color to the DTCG color format: sRGB components 0-1, #rrggbb, and alpha when not opaque.
  * Spec: https://www.designtokens.org/TR/2025.10/format/#color
- *
- * Based on spec examples (Example 7, 45, 54), color format includes:
- * - colorSpace: "srgb"
- * - components: [r, g, b] (normalized 0-1)
- * - hex: "#rrggbb"
- * - alpha: 0-1 (optional, for transparency)
+ * A color that cannot be read is noted in `skipped` and left out.
  */
-function hexToDtcgColor(color, alpha = 1) {
-  let r, g, b;
-
-  // Handle rgba(r, g, b, a) format
-  if (typeof color === 'string' && color.includes('rgba')) {
-    const match = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-    if (match) {
-      r = parseInt(match[1]) / 255;
-      g = parseInt(match[2]) / 255;
-      b = parseInt(match[3]) / 255;
-      alpha = match[4] ? parseFloat(match[4]) : 1;
-
-      const hexR = parseInt(match[1]).toString(16).padStart(2, '0');
-      const hexG = parseInt(match[2]).toString(16).padStart(2, '0');
-      const hexB = parseInt(match[3]).toString(16).padStart(2, '0');
-      const hexValue = `#${hexR}${hexG}${hexB}`;
-
-      const result: DtcgColorValue = {
-        colorSpace: 'srgb',
-        components: [
-          Math.round(r * 1000) / 1000,
-          Math.round(g * 1000) / 1000,
-          Math.round(b * 1000) / 1000
-        ],
-        hex: hexValue
-      };
-
-      // Include alpha only if it's not 1 (fully opaque)
-      if (alpha !== 1) {
-        result.alpha = Math.round(alpha * 1000) / 1000;
-      }
-
-      return result;
-    }
+function toDtcgColor(color: string, skipped: Set<string>): DtcgColorValue | null {
+  const parsed = parseCssColor(color);
+  if (!parsed) {
+    skipped.add(String(color).slice(0, 80));
+    return null;
   }
-
-  // Handle rgb(r, g, b) format
-  if (typeof color === 'string' && color.includes('rgb')) {
-    const match = color.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
-    if (match) {
-      r = parseInt(match[1]) / 255;
-      g = parseInt(match[2]) / 255;
-      b = parseInt(match[3]) / 255;
-
-      const hexR = parseInt(match[1]).toString(16).padStart(2, '0');
-      const hexG = parseInt(match[2]).toString(16).padStart(2, '0');
-      const hexB = parseInt(match[3]).toString(16).padStart(2, '0');
-      const hexValue = `#${hexR}${hexG}${hexB}`;
-
-      return {
-        colorSpace: 'srgb',
-        components: [
-          Math.round(r * 1000) / 1000,
-          Math.round(g * 1000) / 1000,
-          Math.round(b * 1000) / 1000
-        ],
-        hex: hexValue
-      };
-    }
-  }
-
-  // Handle hex format. Named colours reach here too, and a three-letter one
-  // expands into six valid-looking characters, so test for hex before shorthand.
-  let cleanHex = /^#?[0-9a-f]{3,8}$/i.test(color) ? color.replace('#', '') : '';
-
-  if (cleanHex.length === 3) {
-    cleanHex = cleanHex.split('').map(c => c + c).join('');
-  }
-  // #rrggbbaa carries the alpha in its last pair.
-  if (cleanHex.length === 8) {
-    alpha = parseInt(cleanHex.substring(6, 8), 16) / 255;
-    cleanHex = cleanHex.substring(0, 6);
-  }
-
-  if (cleanHex.length !== 6) {
-    return {
-      colorSpace: 'srgb',
-      components: [0, 0, 0],
-      hex: '#000000'
-    };
-  }
-
-  // Parse RGB components
-  r = parseInt(cleanHex.substring(0, 2), 16) / 255;
-  g = parseInt(cleanHex.substring(2, 4), 16) / 255;
-  b = parseInt(cleanHex.substring(4, 6), 16) / 255;
-
-  const result: DtcgColorValue = {
+  const { r, g, b, a } = parsed;
+  return {
     colorSpace: 'srgb',
-    components: [
-      Math.round(r * 1000) / 1000,
-      Math.round(g * 1000) / 1000,
-      Math.round(b * 1000) / 1000
-    ],
-    hex: `#${cleanHex}`
+    components: [r, g, b].map((channel) => thousandth(channel / 255)),
+    hex: serializeHex({ r, g, b, a: 1 }),
+    ...(a < 1 ? { alpha: thousandth(a) } : {}),
   };
-
-  // Include alpha only if it's not 1 (fully opaque)
-  if (alpha !== 1) {
-    result.alpha = Math.round(alpha * 1000) / 1000;
-  }
-
-  return result;
 }
 
 /**
@@ -183,7 +92,7 @@ function sanitizeTokenName(name) {
 /**
  * Export colors to DTCG format
  */
-function exportColors(colors) {
+function exportColors(colors, skipped: Set<string>) {
   if (!colors || !colors.palette || colors.palette.length === 0) {
     return null;
   }
@@ -197,12 +106,8 @@ function exportColors(colors) {
       if (value) {
         // Handle both direct color values and objects with color property
         const colorValue = typeof value === 'string' ? value : (value as { color?: string }).color;
-        if (colorValue) {
-          semantic[sanitizeTokenName(key)] = {
-            $type: 'color',
-            $value: hexToDtcgColor(colorValue)
-          };
-        }
+        const $value = colorValue && toDtcgColor(colorValue, skipped);
+        if ($value) semantic[sanitizeTokenName(key)] = { $type: 'color', $value };
       }
     }
     if (Object.keys(semantic).length > 0) {
@@ -216,11 +121,11 @@ function exportColors(colors) {
     .filter(colorEntry => colorEntry.confidence !== 'low')
     .slice(0, 30) // Limit to top 30 colors
     .forEach((colorEntry, index) => {
-      const name = `palette-${index + 1}`; // Use numbered names with prefix
-
-      palette[name] = {
+      const $value = toDtcgColor(colorEntry.color, skipped);
+      if (!$value) return;
+      palette[`palette-${index + 1}`] = {
         $type: 'color',
-        $value: hexToDtcgColor(colorEntry.color),
+        $value,
         $description: `Count: ${colorEntry.count || 0}, Confidence: ${colorEntry.confidence || 'unknown'}`
       };
     });
@@ -263,20 +168,17 @@ function exportTypography(typography) {
   }
 
   // Export text styles as composite typography tokens
-  const textStyles: Record<string, any> = {};
-  typography.styles.slice(0, 10).forEach((style, index) => {
+  const groups = new Map<string, { base: string; value: Record<string, any>; count: number; assumed: boolean }>();
+  typography.styles.forEach((style, index) => {
     // fontFamily and fontSize identify the style; without them a DTCG typography
     // token cannot be both valid and honest, so skip rather than fabricate.
     if (!style.family || !style.size) return;
 
     // fontSize must be expressible as a px/rem dimension; skip the token if not
-    // (e.g. a "%" size) rather than emit an invalid one.
+    // (e.g. a "%" size) rather than emit an invalid one. Size 0 is hidden text.
     const fontSize = toDtcgDimension(style.size);
-    if (!fontSize) return;
+    if (!fontSize || fontSize.value <= 0) return;
 
-    const name = style.context
-      ? `text-${sanitizeTokenName(style.context)}`
-      : `text-${index + 1}`;
     const familyName = sanitizeTokenName(style.family) || `font-${index + 1}`;
 
     // DTCG typography is a composite that requires all five sub-fields. weight,
@@ -286,17 +188,39 @@ function exportTypography(typography) {
     // DTCG composite typography (§9.8): each sub-field is a RAW value of its
     // type (or a reference), NOT a nested {$type,$value} token. fontFamily is a
     // reference to the font-family token; the rest are raw dimension/number values.
-    textStyles[name] = {
-      $type: 'typography',
-      $value: {
-        fontFamily: `{typography.font-family.${familyName}}`,
-        fontSize,
-        fontWeight: typeof style.weight === 'number' ? style.weight : parseInt(style.weight) || 400,
-        lineHeight: style.lineHeight ? (parseFloat(style.lineHeight) || 1.5) : 1.5,
-        letterSpacing: ((style.letterSpacing ?? style.spacing) && toDtcgDimension(style.letterSpacing ?? style.spacing)) || { value: 0, unit: 'px' }
-      }
+    const value = {
+      fontFamily: `{typography.font-family.${familyName}}`,
+      fontSize,
+      fontWeight: typeof style.weight === 'number' ? style.weight : parseInt(style.weight) || 400,
+      lineHeight: parseFloat(style.lineHeight) || 1.5,
+      letterSpacing: ((style.letterSpacing ?? style.spacing) && toDtcgDimension(style.letterSpacing ?? style.spacing)) || { value: 0, unit: 'px' }
     };
+    const base = style.context ? `text-${sanitizeTokenName(style.context)}` : 'text';
+    const key = `${base} ${JSON.stringify(value)}`;
+    const group = groups.get(key) ?? { base, value, count: 0, assumed: true };
+    group.count += Number(style.count) || 1;
+    group.assumed &&= !parseFloat(style.lineHeight);
+    groups.set(key, group);
   });
+
+  const sorted = [...groups].sort(([aKey, a], [bKey, b]) =>
+    b.value.fontSize.value - a.value.fontSize.value || (aKey < bKey ? -1 : 1)
+  ).map(([, group]) => group);
+  const leaders = new Map<string, typeof sorted[number]>();
+  for (const group of sorted) if (group.count > (leaders.get(group.base)?.count ?? 0)) leaders.set(group.base, group);
+
+  // Only the plain name follows usage, so a small change in counts does not rename the rest.
+  const textStyles: Record<string, any> = {};
+  for (const group of sorted) {
+    const { base, value } = group;
+    const sized = `${base}-${sanitizeTokenName(`${value.fontSize.value}${value.fontSize.unit}`)}-${value.fontWeight}`;
+    let name = leaders.get(base) === group ? base : sized;
+    for (let n = 2; name in textStyles; n++) name = `${sized}-${n}`;
+    textStyles[name] = {
+      $type: 'typography', $value: value,
+      ...(group.assumed ? { $extensions: { [EXTENSION_KEY]: { assumed: ['lineHeight'] } } } : {}),
+    };
+  }
 
   if (Object.keys(textStyles).length > 0) {
     typographyTokens.style = textStyles;
@@ -315,8 +239,8 @@ function exportSpacing(spacing) {
 
   const spacingTokens: Record<string, any> = {};
 
-  spacing.commonValues.slice(0, 12).forEach((value, index) => {
-    const dim = toDtcgDimension(value.px || value);
+  mostUsed(spacing.commonValues, (entry: any) => entry?.px ?? entry, 12, undefined, 0).forEach(({ value }, index) => {
+    const dim = toDtcgDimension(value);
     if (!dim) return; // inexpressible unit (%, vw, …): omit from DTCG output
     spacingTokens[`spacing-${index + 1}`] = { $type: 'dimension', $value: dim };
   });
@@ -334,11 +258,9 @@ function exportBorderRadius(borderRadius) {
 
   const radiusTokens: Record<string, any> = {};
 
-  borderRadius.values
-    .filter(entry => entry.confidence !== 'low')
-    .slice(0, 6)
-    .forEach((entry, index) => {
-      const dim = toDtcgDimension(entry.value);
+  mostUsed(borderRadius.values.filter(entry => entry.confidence !== 'low'), (entry: any) => uniformRadius(entry.value), 6, value => !toDtcgDimension(value), 0)
+    .forEach(({ value }, index) => {
+      const dim = toDtcgDimension(value);
       if (!dim) return; // e.g. a "50%" pill radius: no valid px/rem form, omit
       radiusTokens[`radius-${index + 1}`] = { $type: 'dimension', $value: dim };
     });
@@ -349,7 +271,7 @@ function exportBorderRadius(borderRadius) {
 /**
  * Export borders to DTCG format
  */
-function exportBorders(borders) {
+function exportBorders(borders, skipped: Set<string>) {
   if (!borders || !borders.combinations || borders.combinations.length === 0) {
     return null;
   }
@@ -376,12 +298,11 @@ function exportBorders(borders) {
 
       // Add color if not seen and valid
       if (combo.color && !seenColors.has(combo.color)) {
-        const colorIndex = seenColors.size + 1;
-        colors[`border-color-${colorIndex}`] = {
-          $type: 'color',
-          $value: hexToDtcgColor(combo.color)
-        };
-        seenColors.add(combo.color);
+        const $value = toDtcgColor(combo.color, skipped);
+        if ($value) {
+          colors[`border-color-${seenColors.size + 1}`] = { $type: 'color', $value };
+          seenColors.add(combo.color);
+        }
       }
     });
 
@@ -399,7 +320,7 @@ function exportBorders(borders) {
 /**
  * Export shadows to DTCG format
  */
-function exportShadows(shadows) {
+function exportShadows(shadows, skipped: Set<string>) {
   if (!shadows || shadows.length === 0) {
     return null;
   }
@@ -417,10 +338,10 @@ function exportShadows(shadows) {
         offsetY: dim(layer.offsetY),
         blur: dim(layer.blur),
         spread: dim(layer.spread),
-        color: hexToDtcgColor(layer.color ?? '#000000'),
+        color: toDtcgColor(layer.color ?? '#000000', skipped),
         ...(layer.inset ? { inset: true } : {}),
       }));
-      if (!layers.length) return;
+      if (!layers.length || layers.some((layer) => !layer.color)) return;
 
       shadowTokens[`shadow-${index + 1}`] = {
         $type: 'shadow',
@@ -436,6 +357,7 @@ function exportShadows(shadows) {
  */
 export function toDtcgTokens(extractionResult: BrandingResult): Record<string, any> {
   const w3cTokens: Record<string, any> = {};
+  const skipped = new Set<string>();
 
   // Document-level provenance + version contract. The DTCG $extensions mechanism
   // is the only sanctioned channel for vendor data, and the spec requires other
@@ -445,7 +367,7 @@ export function toDtcgTokens(extractionResult: BrandingResult): Record<string, a
   };
 
   // Export colors
-  const colors = exportColors(extractionResult.colors);
+  const colors = exportColors(extractionResult.colors, skipped);
   if (colors) {
     w3cTokens.color = colors;
   }
@@ -469,16 +391,18 @@ export function toDtcgTokens(extractionResult: BrandingResult): Record<string, a
   }
 
   // Export borders
-  const borders = exportBorders(extractionResult.borders);
+  const borders = exportBorders(extractionResult.borders, skipped);
   if (borders) {
     w3cTokens.border = borders;
   }
 
   // Export shadows
-  const shadows = exportShadows(extractionResult.shadows);
+  const shadows = exportShadows(extractionResult.shadows, skipped);
   if (shadows) {
     w3cTokens.shadow = shadows;
   }
+
+  if (skipped.size) w3cTokens.$extensions[EXTENSION_KEY] = { ...w3cTokens.$extensions[EXTENSION_KEY], skippedColors: [...skipped] };
 
   return w3cTokens;
 }

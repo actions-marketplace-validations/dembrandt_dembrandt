@@ -36,7 +36,212 @@
 /**
  * dembrandt output contract version. Bump per the policy documented above.
  *
- *  1.19.0 — four additions in one unreleased step. colors.semanticEvidence
+ *  1.51.0 — BEHAVIOR: a crawl takes the primary that at least two pages and a third of the crawl
+ *          share when no page agrees with the homepage, also when the homepage chose by a class
+ *          or a button and one of those pages did too. A tie keeps the homepage. A black, white
+ *          or grey still needs more than half of the pages and weak evidence at home.
+ *  1.50.0 — BEHAVIOR: colours inside the open shadow roots of a site's own web components join
+ *          the end of colors.palette when the page itself lacks them, with `sources: ['web
+ *          component']`, and count in `detected` and `occurrences`. Own means three or more
+ *          kinds of component under one name prefix, and none of a consent banner, chat or
+ *          survey. The semantic roles still come from the page alone.
+ *  1.49.0 — breakpoints[].count: how many media rules switch at the width.
+ *  1.48.0 — components.buttons[].aboveFold: the look is on the first screen. BEHAVIOR: the
+ *          fill of the main button, first looked for there, is the primary, also in black, white or a
+ *          pale colour, when the first pick is on no button, not in the logo and not named
+ *          as the brand. `semanticEvidence.primary.rule` is then `main-button`.
+ *  1.47.0 — components.sections[], iconButtons[], tabs[] and accordions[]: the bands of the
+ *          page from the top down, buttons with an icon and no words, tab lists with
+ *          the selected tab, and accordion rows.
+ *  1.46.0 — meta.errorPage and pages[].errorPage, `fontFamily` on badges. BEHAVIOR: ten or more boxes of one size, each in a fill of
+ *          its own, are colour samples and count for no colour, also when every box sits
+ *          in a wrapper. More than twenty equal dots, 12px or smaller, weigh as one use of
+ *          their colour when the primary is chosen. Their counts stay as measured.
+ *  1.45.0 — components.buttons[]: `source: "frame"` on a button seen only in a frame of
+ *          the same site; it has no measured states. BEHAVIOR: buttons inside open shadow
+ *          roots are found, and so are a header pushed down by a notice and a footer that
+ *          is not a footer element or has no text links.
+ *  1.44.0 — components.buttons[].states.default: `fontFamily`. BEHAVIOR: semantic.primary
+ *          is no longer the page's text or background colour or a pale button when a
+ *          declared or logo colour is in use (rules `not-text`, `not-background`,
+ *          `not-quiet-button`). A crawl takes the primary most of its pages elect when
+ *          the homepage's own rests on usage alone. A button reports the font, size,
+ *          weight and colour of the words in it, siteName comes from more page titles,
+ *          and a font family has no build hash in its name.
+ *  1.43.0 — no field changes. BEHAVIOR: a text style carries the line height most of its
+ *          text is set on, not the first one found, and menu links report the size, weight
+ *          and colour of the words in them when a child element styles those.
+ *  1.42.0 — components.navigation[]: `rows` on a header made of several bars, the fill
+ *          and height of each from the top of the page down. BEHAVIOR: a header with
+ *          one link is measured, and a language switch is not the current link.
+ *          Pages with smooth scrolling are read to their end before measuring, so lazy
+ *          content below the first screens is counted.
+ *  1.41.0 — no field changes. BEHAVIOR: a contrast pair keeps the direction most of
+ *          its text has. A header of icon buttons is measured, and the menu link to
+ *          the page itself is the current one when no other mark says so. The fill of
+ *          a skip link that waits out of sight is not counted as a color.
+ *  1.40.0 — components: `cards` (drawn boxes the page repeats, with title and body
+ *          type, padding, columns and gap) and `navigation` (header, sidebar and
+ *          footer, with their most common link and the marked current one). Both
+ *          are read before menus are opened and carry `states.hover`.
+ *          Buttons list up to 16 looks instead of 8, a link drawn as a button ranks with
+ *          buttons, and the open page in a menu is not one. Text on a gradient is graded
+ *          against its worst color, text on a picture or a wide gradient is left out and
+ *          counted in `wcagUngraded`, and so is text that cannot be seen. A state pair mixes in the alpha of its
+ *          text, and focus is read with the pointer away. A chart or syntax token is not elected primary.
+ *  1.39.0 — no field changes. BEHAVIOR: a border takes its color and style from a
+ *          side that is drawn, `breakpoints` reads em, rem, decimals, range syntax and nested
+ *          rules, an animation keeps its whole easing, and `siteName` on a subpage is the site,
+ *          not the page title.
+ *  1.38.0 — the DTCG export reads every CSS color form. oklab, oklch, color(), space
+ *          separated rgb and 4-digit hex were written as black. A color that cannot be read is
+ *          left out and named in $extensions `skippedColors`, and a line height the page left
+ *          at normal is marked `assumed`.
+ *  1.37.0 — no field changes. BEHAVIOR: a mark in the header that links to another site
+ *          is a logo only when it is named as this site's own. `logo` can be null and
+ *          `logoInstances` shorter where a GitHub icon or a sponsor's mark was listed.
+ *  1.36.0 — no field changes. BEHAVIOR: our clicks no longer send a form. A cookie
+ *          notice over the page that is answered by sending a form is taken out
+ *          unanswered; other gates of that kind stay open and are measured as they are.
+ *  1.35.0 — no field changes. BEHAVIOR: `wcag`, `voice`, `url` and the links a crawl
+ *          follows are read before menus are clicked open. A theme button in the
+ *          navigation no longer flips the measured contrast, and text or contrast
+ *          that exists only in an opened menu is no longer included. A menu button that
+ *          loads another page no longer adds that page's colors to the palette.
+ *  1.34.0 — no field changes. BEHAVIOR: a site that answers 401, 403, 405, 429, 503 or 567
+ *          with a recognised block page is an error (PAGE_BLOCKED), where the
+ *          block page's own look was returned as the site's. A Chinese cookie notice is
+ *          accepted like an English one, so its colours no longer count.
+ *  1.33.0 — components: buttons, inputs, links and badges carry `states.hover`
+ *          measured on a real element, buttons and links also `states.focus`
+ *          and `states.active`. A state holds only what changes, is null when
+ *          nothing does (for active: nothing beyond hover), and is missing when
+ *          it was not measured. `disabled: true` marks a button or input look
+ *          found on disabled controls only. BEHAVIOR: a link's hover was taken
+ *          from any a:hover rule in the stylesheets and could belong to
+ *          another link; links read in the dark theme have none now.
+ *  1.32.0 — no field changes. BEHAVIOR: the DTCG export holds every visible
+ *          text style, where it held the ten largest. A context's plain name
+ *          (text-body) is its most used style; the others add size and weight
+ *          (text-body-18px-400). Spacing and radius tokens there and in
+ *          DESIGN.md are the most used values, not the smallest. DESIGN.md
+ *          names text styles by use, lists a repeated one once, and leaves out
+ *          a secondary equal to the primary. A crawl's typography.styles[].count
+ *          sums the pages' counts, where it counted appearances, and the
+ *          style's case, letter spacing and line height are each the most used
+ *          value.
+ *          spacing.commonValues counts flex and grid gaps in px. Contrast pairs
+ *          come from any HTML element in body with its own drawn text, up to
+ *          about 1,500 of them, not a list of tags. Known cookie banners are removed
+ *          before measuring and --cmplz variables are dropped. A token check
+ *          skips text of size 0.
+ *  1.31.0 — no field changes. BEHAVIOR: hover and focus colours are read from
+ *          visible, reachable elements across the page, one per distinct look
+ *          first, at the end of their transition. They came from the first 20 elements in
+ *          the markup, often a nav and its closed menu, 100ms into the
+ *          transition. colors.palette gains hover fills, wcag state pairs and
+ *          motion.interactiveDeltas change with them.
+ *  1.30.1 — no field changes. BEHAVIOR: the waits for a rendered page apply the
+ *          timeouts they state, where 30s applied before. A local page that has
+ *          finished loading gets one 10s wait and no reload. dembrandt.com and
+ *          stripe.com: no value changed against 0.48.0. meta.errors can name a
+ *          failed contrast pass (stage `wcag`).
+ *  1.30.0 — no field changes. BEHAVIOR: --ai is removed and accepted as a
+ *          no-op, so colors.semantic.primary on an --ai run is the elected
+ *          primary, as without the flag. --compare takes only a local file;
+ *          a baseline id is refused instead of being sent to an endpoint
+ *          that no longer exists.
+ *  1.29.0 — a sprite logo (a css-background with an offset, no child
+ *          elements, not covered) has a dataUri that is a PNG of its
+ *          rendered box, not the whole sheet. logo.url still names the
+ *          sheet. Drift compares css-background logos by url, not bytes,
+ *          since a screenshot is not byte-stable between runs.
+ *  1.28.0 — colors.occurrences[].slot is the nearest enclosing landmark:
+ *          dialog, nav, header, footer, aside, main, or body. One colour on
+ *          one paint gets a row per slot, so the row count grows and a
+ *          per-colour total is the sum over slots. Palette and semantic are
+ *          unchanged. state stays null.
+ *  1.27.0 — no field changes. BEHAVIOR: components.inputs.*[].states.focus
+ *          is read from the field while focused, with transitions off, and
+ *          holds only the properties that differ from default; null when
+ *          focus changes nothing. It was assembled from stylesheet rules that
+ *          named :focus, which picked up error-state rules and unresolved
+ *          var() values. An autofocused field's default is read unfocused.
+ *          Palette, semantic colours, buttons and typography are unchanged
+ *          against 0.47.0 on three reference sites.
+ *  1.26.0 — logoInstances[] no longer carry `dataUri` fetched from their url;
+ *          only `logo` does. Inline SVG instances keep the markup they were
+ *          drawn from. A page that showed one sprite file five times put
+ *          340 KB of repeated bytes in its run; that run drops from
+ *          501 KB to 138 KB. No formatter, /app or skill reads an
+ *          instance's bytes.
+ *  1.25.0 — components.inputs.*[] gain `types`: every input type that shares
+ *          the entry's style, specificType first, merged across a crawl's pages.
+ *          specificType is unchanged. DESIGN.md lists the types when one style
+ *          covers more than one. BEHAVIOR: a crawl, from a sitemap or from the
+ *          page's own links (--crawl, and the MCP tools), also skips avif, ico,
+ *          webm, txt, md, xml, json, csv, rss, atom and css files. The page
+ *          slots they used go to real pages, so merged tokens and
+ *          meta.crawl.pages can differ from 1.24.0. A crawled page that
+ *          redirects off the site, to a host that is neither the one asked
+ *          for, the first page's, nor a subdomain or parent domain of either,
+ *          such as a sign-in provider, is left out of the merge.
+ *  1.24.0 — no field changes. BEHAVIOR: a logo, favicon, sitemap or PDF
+ *          logo URL that a public page names is fetched only from public
+ *          addresses, checked on every redirect. Only a page on a local IP
+ *          address, localhost or a .localhost name may name private hosts; an
+ *          intranet or /etc/hosts name needs DEMBRANDT_ALLOW_PRIVATE_FETCH=1.
+ *          Logo bytes without an image content type are no longer inlined,
+ *          nor PDF logo bytes without an image type or a generic type and an
+ *          image file name, so logo.svg or the data URI can be missing where
+ *          1.23.0 had one. dembrandt.com
+ *          drifts 0 against 0.43.0, its logo and four favicons unchanged.
+ *  1.23.0 — components.buttons[].states.default gains `backgroundImage`,
+ *          set when a gradient layer paints the button at rest: it has a
+ *          visible colour stop, is not clipped to text, and by its size,
+ *          position and repeat covers at least half the button each way.
+ *          BEHAVIOR: a gradient-filled call to action with a transparent
+ *          backgroundColor counts as filled, so it is kept and ranks as filled.
+ *          A family that sets an h1 a reader can see (on screen, not clipped,
+ *          not transparent, larger than 1px) stays in typography.styles
+ *          whatever its share of counted text, so it leaves
+ *          sources.filteredFamilies.
+ *  1.22.0 — meta gains `readiness`: per wait (hydration, stabilization) its
+ *          ms, networkIdle, fontsSettled and endedBy (quiet | cap | error). BEHAVIOR:
+ *          inline style changes no longer hold the DOM-quiet window open, so
+ *          animated pages stop running both waits to their 8s and 4s caps.
+ *          dembrandt.com drifts 0 against 0.41.0. On 174 labelled sites every
+ *          accuracy tier is equal or better; drift ignores the new field. A
+ *          merged crawl keeps the first page's readiness. --header and
+ *          --basic-auth reach the requested site only (with or without www, and
+ *          its https upgrade); meta.sessionWarnings says so when a redirect
+ *          leaves it.
+ *  1.21.0 — no field changes. BEHAVIOR: a link or role=button of button size
+ *          (28-80px tall, 64-480px wide, with text) counts as a call to action
+ *          without a button class, and when its own background is transparent
+ *          its ::before or ::after fill is read. semantic.primary moves on 9 of
+ *          175 corpus sites: 8 to a colour labelled as the brand's, and one
+ *          unlabelled site gains a primary. dembrandt.com drifts 24 against
+ *          threshold 10 on the primary role alone; --compare <baseline>
+ *          --approve once clears it. With --dark-mode, the dark pass waits up
+ *          to 3s for the page surface to change instead of a fixed 500ms, so a
+ *          theme that switches late is read dark rather than as its light
+ *          version; sites without a dark theme take up to 3s longer.
+ *  1.20.0 — components.buttons[] and components.inputs.*[] gain `box`: the
+ *          rendered height in whole px with boxSizing, lineHeight, minHeight
+ *          and derivedHeight (line-height + vertical padding + border, null
+ *          for inline boxes), so a consumer can tell a set control height
+ *          from a derived one and compare buttons against inputs. Only
+ *          single-line controls carry it; a textarea or editor body does not.
+ *          Additive: 1.19.x consumers ignore it. BEHAVIOR: a button whose
+ *          padding or font size differs from another's is its own variant
+ *          instead of collapsing into it, in the page sample and in a crawl
+ *          merge. Drift reads neither components nor box: 0 on dembrandt.com.
+ *          Values move for an unchanged site: an inline SVG logo drawn from a
+ *          sprite (<use> pointing at a symbol elsewhere on the page) carries
+ *          that symbol in logo.markup and logo.dataUri; both rendered empty
+ *          before. Drift reports a changed logo once for such sites.
+ *  1.19.0 — four additions in one step, shipped in 0.39. colors.semanticEvidence
  *          .primary records how the primary was decided: `elected` with the
  *          rule, reason, declaring tokens and runners-up, or `refused` with the
  *          candidates that lost. colors.occurrences counts every colour per
@@ -308,7 +513,7 @@
  *          normalizeExtraction().
  *  1.0.0 — baselined on the 0.16.0 shape.
  */
-export const SCHEMA_VERSION = '1.19.0';
+export const SCHEMA_VERSION = '1.51.0';
 
 /** W3C DTCG spec revision the `--dtcg` export targets. */
 export const DTCG_SPEC_VERSION = '2025.10';
@@ -324,7 +529,7 @@ export const EXTENSION_KEY = 'com.dembrandt';
 
 /** Document-level provenance block embedded in DTCG `$extensions`. */
 export interface DembrandtProvenance {
-  /** Output contract version (SCHEMA_VERSION). */
+  /** Output contract version of the extraction, or of this build when it states none. */
   schemaVersion: string;
   /** dembrandt CLI release that produced this, or null if unknown. */
   toolVersion: string | null;
@@ -365,7 +570,7 @@ function domainOf(url: string | undefined | null): string {
  */
 export function buildDembrandtProvenance(result: ExtractionLike = {}): DembrandtProvenance {
   return {
-    schemaVersion: SCHEMA_VERSION,
+    schemaVersion: result?.meta?.schemaVersion ?? SCHEMA_VERSION,
     toolVersion: result?.meta?.dembrandtVersion ?? null,
     specVersion: DTCG_SPEC_VERSION,
     generator: 'dembrandt',

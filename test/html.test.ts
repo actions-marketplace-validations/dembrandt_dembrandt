@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateHtmlReport } from '../lib/formatters/html.js';
 import { computeDrift } from '../lib/drift.js';
+import { contrastRatio } from '../lib/colors.js';
 
 /**
  * generateHtmlReport is a pure result -> string formatter. These assertions pin
@@ -255,4 +256,66 @@ test('crawl agreement score and page-local outliers appear in the report', () =>
   assert.match(html, /72\/100 consistent across 4 pages/);
   assert.match(html, /page-local: colors #ff0000/);
   assert.doesNotMatch(generateHtmlReport(fixture()), /consistent across/);
+});
+
+test('a box height reaches the preview style only as a number of pixels', () => {
+  const box = (height: unknown) => ({ height, boxSizing: 'border-box', lineHeight: '20px', minHeight: 'auto', derivedHeight: null });
+  const html = generateHtmlReport(fixture({ components: {
+    buttons: [{ states: { default: { backgroundColor: '#133174' } }, text: 'Go', box: box(40) }, { states: { default: {} }, text: 'X', box: box('1px;background:url(evilhost)') }],
+    inputs: [], links: [], badges: [],
+  } } as never));
+  assert.match(html, /height:40px/);
+  assert.doesNotMatch(html, /evilhost/);
+});
+
+test('a zero or negative box height draws no height at all', () => {
+  const box = (height: number) => ({ height, boxSizing: 'border-box', lineHeight: '20px', minHeight: 'auto', derivedHeight: null });
+  const html = generateHtmlReport(fixture({ components: {
+    buttons: [{ states: { default: { backgroundColor: '#133174' } }, text: 'Zero', box: box(0) }, { states: { default: {} }, text: 'Neg', box: box(-8) }],
+    inputs: [], links: [], badges: [],
+  } } as never));
+  assert.doesNotMatch(html, /height:0px|height:-8px/);
+});
+
+test('a style value carrying url() never reaches the report, even protocol-relative', () => {
+  const html = generateHtmlReport(fixture({
+    logo: { source: 'img', url: 'https://example.com/logo.png', dataUri: 'data:image/png;base64,AAAA', background: 'url(//evil.test/x)' },
+  }));
+  assert.doesNotMatch(html, /evil\.test/);
+});
+
+test('the report names what each component changes on hover, focus and press', () => {
+  const html = generateHtmlReport(fixture({ components: {
+    buttons: [{ text: 'Buy', states: { default: { color: '#ffffff' }, hover: { backgroundColor: '#000099' }, focus: { outline: '3px solid #ff9900' }, active: null } },
+      { text: 'Sold out', disabled: true, states: { default: { color: '#cccccc' } } }],
+    inputs: [{ specificType: 'text', states: { default: {}, hover: { border: '1px solid "#333"' } } }],
+    links: [], badges: [{ styleType: 'filled', states: { hover: { backgroundColor: '#dddddd' } } }],
+  } } as never));
+  assert.match(html, /Buy<\/button> <span class="sub">hover background #000099<\/span> <span class="sub">focus outline 3px solid #ff9900<\/span>/);
+  assert.match(html, /Sold out<\/button> <span class="sub">disabled<\/span>/);
+  assert.match(html, /hover border 1px solid &quot;#333&quot;/);
+  assert.match(html, /filled<\/span> <span class="sub">hover background #dddddd<\/span>/);
+  assert.doesNotMatch(html, /<span class="sub">active/);
+});
+
+test('report text passes 4.5:1 on the page and on its badges in both themes', () => {
+  const css = generateHtmlReport(fixture());
+  const tints = Object.fromEntries([...css.matchAll(/\.b-(\w+)\{background:rgba\((\d+),(\d+),(\d+),([.\d]+)\);color:var\(--(\w+)\)/g)]
+    .map((m) => [m[6], m.slice(2, 6).map(Number)]));
+  assert.deepEqual(Object.keys(tints).sort(), ['avg', 'bad', 'good']);
+  const themes = [...css.matchAll(/\{color-scheme:\w+;([^}]*)\}/g)].map((m) => Object.fromEntries(m[1].split(';').map((d) => d.slice(2).split(/:(.*)/))));
+  assert.equal(themes.length, 2);
+  const hex = (c: string) => (c.length === 4 ? `#${[...c.slice(1)].map((x) => x + x).join('')}` : c);
+  for (const t of themes) {
+    const passes = (name: string, bg: string) => {
+      const ratio = contrastRatio(hex(t[name]), bg);
+      assert.ok(ratio !== null && ratio >= 4.5, `--${name} on ${bg}: ${ratio}`);
+    };
+    for (const name of ['ink', 'muted', 'accent', 'good', 'avg', 'bad']) passes(name, hex(t.bg));
+    for (const name of ['ink', 'muted']) passes(name, hex(t.surface));
+    for (const [name, [r, g, b, a]] of Object.entries(tints)) {
+      const under = [1, 3, 5].map((i) => parseInt(hex(t.bg).slice(i, i + 2), 16));
+      passes(name, `#${[r, g, b].map((v, i) => Math.round(v * a + under[i] * (1 - a)).toString(16).padStart(2, '0')).join('')}`);
+    }
+  }
 });

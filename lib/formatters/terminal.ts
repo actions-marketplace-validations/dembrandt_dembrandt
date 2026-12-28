@@ -11,6 +11,29 @@ import { color } from './theme.js';
 import { formatPageList } from '../run-summary.js';
 import { convertColor, formatColor, gradeWcagPair, passesAA } from '../colors.js';
 import type { ColorFormat } from '../colors.js';
+import { renderableHeight } from '../extractors/control-box.js';
+import { normalizeRadius } from '../radius-normalize.js';
+import { parseShadowLayer, splitShadowLayers } from '../shadow-parse.js';
+
+function visibleShadow(shadow: string): string {
+  return splitShadowLayers(shadow)
+    .filter((layer) => {
+      const parsed = parseShadowLayer(layer);
+      const paint = parsed?.color ? convertColor(parsed.color) : null;
+      return !paint || !/, 0\)$/.test(paint.rgb);
+    })
+    .join(', ');
+}
+
+function shortShadowOf(shadow: string): string {
+  const visible = visibleShadow(shadow);
+  return visible.length > 40 ? visible.substring(0, 37) + '...' : visible;
+}
+
+function hexOf(formats: { hex: string; rgb: string; hasAlpha: boolean }): string {
+  const alpha = formats.hasAlpha ? parseFloat(formats.rgb.split(',')[3]) : NaN;
+  return Number.isFinite(alpha) ? formats.hex + Math.round(alpha * 255).toString(16).padStart(2, '0') : formats.hex;
+}
 
 /**
  * Creates a clickable terminal link using ANSI escape codes
@@ -57,6 +80,7 @@ export function displayResults(data: BrandingResult, options: { colorFormat?: Co
   displayGradients(data.gradients);
   displayButtons(data.components?.buttons, colorFormat);
   displayBadges(data.components?.badges, colorFormat);
+  displayRegions(data.components, colorFormat);
   displayInputs(data.components?.inputs, colorFormat);
   displayLinks(data.components?.links, colorFormat);
   displayBreakpoints(data.breakpoints);
@@ -138,8 +162,8 @@ function normalizeColorFormat(colorString) {
 function colorCell(colorString, colorFormat: ColorFormat = 'hex'): string {
   const raw = String(colorString);
   const formats = normalizeColorFormat(raw);
-  const primary = colorFormat === 'source' ? raw : (formats[colorFormat] || formats.hex);
-  const secondary = colorFormat === 'rgb' ? formats.hex : formats.rgb;
+  const primary = colorFormat === 'source' ? raw : colorFormat === 'hex' ? hexOf(formats) : (formats[colorFormat] || formats.hex);
+  const secondary = colorFormat === 'rgb' ? hexOf(formats) : formats.rgb;
 
   let swatch;
   try {
@@ -269,7 +293,7 @@ function displayColors(colors, colorFormat: ColorFormat = 'hex') {
   // Display each color on a single line: swatch, hex, role, rgb, oklch.
   // lch is omitted here for compactness but remains in JSON output.
   const primaryOf = (c) => {
-    const notations = { hex: c.hex, rgb: c.rgb, lch: c.lch, oklch: c.oklch, source: c.source || c.hex };
+    const notations = { hex: hexOf(c), rgb: c.rgb, lch: c.lch, oklch: c.oklch, source: c.source || c.hex };
     return notations[colorFormat] || c.hex;
   };
   const primaryWidth = Math.max(7, ...uniqueColors.map((c) => primaryOf(c).length));
@@ -280,7 +304,7 @@ function displayColors(colors, colorFormat: ColorFormat = 'hex') {
     // chalk.bgHex needs one, and the identity column must remain stable.
     const primary = primaryOf(entry).padEnd(primaryWidth);
     // Secondary dim column never repeats the primary notation.
-    const secondary = colorFormat === 'rgb' ? hex : rgb;
+    const secondary = colorFormat === 'rgb' ? hexOf(entry) : rgb;
     const isLast = index === uniqueColors.length - 1;
     const branch = isLast ? '└─' : '├─';
 
@@ -337,7 +361,7 @@ function displayColors(colors, colorFormat: ColorFormat = 'hex') {
   const remaining = (colors.cssVariables ? Math.max(0, Object.keys(colors.cssVariables).length - cssVarLimit) : 0) +
     (colors.palette ? Math.max(0, colors.palette.length - paletteLimit) : 0);
   if (remaining > 0) {
-    console.log(chalk.dim(`│  └─`) + ' ' + chalk.dim(`+${remaining} more in JSON`));
+    console.log(chalk.dim(`│  └─`) + ' ' + chalk.dim(`+${remaining} more, all written by --save-output`));
   }
   console.log(chalk.dim('│'));
 }
@@ -519,7 +543,11 @@ function displayBorders(borders, colorFormat: ColorFormat = 'hex') {
 function displayShadows(shadows) {
   if (!shadows || shadows.length === 0) return;
 
-  const highConfShadows = shadows.filter(s => s.confidence === 'high' || s.confidence === 'medium');
+  const seen = new Set<string>();
+  const highConfShadows = shadows
+    .filter(s => s.confidence === 'high' || s.confidence === 'medium')
+    .map(s => ({ ...s, shadow: visibleShadow(s.shadow) }))
+    .filter(s => s.shadow && !seen.has(s.shadow) && seen.add(s.shadow));
   if (highConfShadows.length === 0) return;
 
   // Sort by confidence first (high > medium), then by count
@@ -580,7 +608,9 @@ function displayButtons(buttons, colorFormat: ColorFormat = 'hex') {
       const defaultBg = btn.states.default.backgroundColor;
       const isTransparent = defaultBg.includes('rgba(0, 0, 0, 0)') || defaultBg === 'transparent';
 
-      if (isTransparent) {
+      if (btn.states.default.backgroundImage) {
+        console.log(chalk.dim(`│  ${btnBranch}`) + ' ' + chalk.bold('Variant: gradient') + ' ' + chalk.dim(btn.states.default.backgroundImage));
+      } else if (isTransparent) {
         console.log(chalk.dim(`│  ${btnBranch}`) + ' ' + chalk.bold('Variant: transparent'));
       } else {
         console.log(chalk.dim(`│  ${btnBranch}`) + ' ' + chalk.bold(`Variant: ${colorCell(defaultBg, colorFormat)}`));
@@ -590,22 +620,12 @@ function displayButtons(buttons, colorFormat: ColorFormat = 'hex') {
     }
 
     // Display states
-    const stateOrder = [
-      { key: 'default', label: 'Default' },
-      { key: 'hover', label: 'Hover' },
-      { key: 'active', label: 'Active' },
-      { key: 'focus', label: 'Focus' },
-    ];
-
-    const availableStates = stateOrder.filter(s => btn.states[s.key]);
-
-    availableStates.forEach((stateInfo, stateIndex) => {
-      const state = btn.states[stateInfo.key];
-      const isLastState = stateIndex === availableStates.length - 1;
-      const stateBranch = isLastState ? '└─' : '├─';
+    {
+      const state = btn.states.default;
+      const isLastState = !(btn.states.hover || btn.states.focus || btn.states.active);
       const stateIndent = isLastState ? '   ' : '│  ';
 
-      console.log(chalk.dim(`│  ${btnIndent}${stateBranch}`) + ' ' + color.info(stateInfo.label));
+      console.log(chalk.dim(`│  ${btnIndent}${isLastState ? '└─' : '├─'}`) + ' ' + color.info(btn.disabled ? 'Disabled' : 'Default'));
 
       const props = [];
 
@@ -618,24 +638,22 @@ function displayButtons(buttons, colorFormat: ColorFormat = 'hex') {
         props.push({ key: 'text', value: colorCell(state.color, colorFormat) });
       }
 
-      if (stateInfo.key === 'default') {
-        if (state.padding && state.padding !== '0px') {
-          props.push({ key: 'padding', value: state.padding });
-        }
-        if (state.borderRadius && state.borderRadius !== '0px') {
-          props.push({ key: 'radius', value: state.borderRadius });
-        }
+      if (renderableHeight(btn.box)) {
+        props.push({ key: 'height', value: `${renderableHeight(btn.box)}px` });
+      }
+      if (state.padding && state.padding !== '0px') {
+        props.push({ key: 'padding', value: state.padding });
+      }
+      if (state.borderRadius && state.borderRadius !== '0px') {
+        props.push({ key: 'radius', value: normalizeRadius(state.borderRadius) });
       }
 
       if (state.border && state.border !== 'none' && !state.border.includes('0px')) {
         props.push({ key: 'border', value: state.border });
       }
 
-      if (state.boxShadow && state.boxShadow !== 'none') {
-        const shortShadow = state.boxShadow.length > 40
-          ? state.boxShadow.substring(0, 37) + '...'
-          : state.boxShadow;
-        props.push({ key: 'shadow', value: shortShadow });
+      if (state.boxShadow && state.boxShadow !== 'none' && visibleShadow(state.boxShadow)) {
+        props.push({ key: 'shadow', value: shortShadowOf(state.boxShadow) });
       }
 
       if (state.outline && state.outline !== 'none') {
@@ -659,13 +677,51 @@ function displayButtons(buttons, colorFormat: ColorFormat = 'hex') {
           chalk.dim(`${prop.key}: `) + `${prop.value}`
         );
       });
-    });
+    }
+    displayStates(`│  ${btnIndent}`, btn.states, colorFormat);
   });
 
   if (highConfButtons.length > 6) {
     console.log(chalk.dim('│  └─') + ' ' + chalk.dim(`+${highConfButtons.length - 6} more`));
   }
   console.log(chalk.dim('│'));
+}
+
+/** One line per measured state, under the component it belongs to. */
+function displayStates(indent: string, states, colorFormat: ColorFormat) {
+  const measured = ['hover', 'focus', 'active'].filter((name) => states?.[name]);
+  measured.forEach((name, i) => {
+    const s = states[name];
+    const props = [
+      ['bg', s.backgroundColor && colorCell(s.backgroundColor, colorFormat)], ['fill', s.backgroundImage],
+      ['text', s.color && colorCell(s.color, colorFormat)], ['border', s.border],
+      ['shadow', s.boxShadow && (visibleShadow(s.boxShadow) ? shortShadowOf(s.boxShadow) : 'none')], ['outline', s.outline],
+      ['decoration', s.textDecoration], ['transform', s.transform], ['scale', s.scale], ['translate', s.translate], ['opacity', s.opacity],
+    ].filter(([, value]) => value);
+    console.log(chalk.dim(`${indent}${i === measured.length - 1 ? '└─' : '├─'}`) + ' ' + color.info(name[0].toUpperCase() + name.slice(1)) + ' ' +
+      props.map(([key, value]) => chalk.dim(`${key}: `) + value).join('  '));
+  });
+}
+
+function displayRegions(components, colorFormat: ColorFormat = 'hex') {
+  const rows = [
+    ...(components?.navigation ?? []).flatMap((nav) => [
+      [nav.region, `${nav.box?.width}×${nav.box?.height}`, nav.backgroundColor, nav.states],
+      ...(nav.rows ?? []).map((row, i) => [`${nav.region} row ${i + 1}`, `${nav.box?.width}×${row.height}`, row.backgroundColor]),
+    ]),
+    ...(components?.cards ?? []).map((card) => [`card ×${card.count}`, `${card.box?.width}×${card.box?.height}`, card.states?.default?.backgroundColor, card.states]),
+    ...(components?.sections ?? []).slice(0, 12).map((s) => [s.hero ? 'hero section' : 'section', `${s.box?.width}×${s.box?.height}${s.space ? `, space ${s.space.top}/${s.space.bottom}` : ''}${s.content ? `, content ${s.content.width}` : ''}`, s.backgroundColor]),
+    ...(components?.tabs ?? []).map((t) => [`tabs ×${t.tabs}`, `${t.box?.width}×${t.box?.height}`, t.selected?.backgroundColor ?? t.states?.default?.backgroundColor, t.states]),
+    ...(components?.accordions ?? []).map((a) => [`accordion ×${a.count}`, `${a.box?.width}×${a.box?.height}`, a.states?.default?.backgroundColor, a.states]),
+    ...(components?.iconButtons ?? []).map((b) => [`icon button ×${b.count}`, `${b.box?.width}×${b.box?.height}, icon ${b.icon?.width}`, b.states?.default?.backgroundColor, b.states]),
+  ];
+  if (!rows.length) return;
+  console.log(chalk.dim('├─') + ' ' + chalk.bold('Navigation, Sections & Cards'));
+  rows.forEach(([name, size, fill, states], i) => {
+    const last = i === rows.length - 1;
+    console.log(chalk.dim(`│  ${last ? '└─' : '├─'}`) + ' ' + color.info(name) + ' ' + chalk.dim(size) + (fill ? ' ' + colorCell(fill, colorFormat) : ''));
+    displayStates(`│  ${last ? '   ' : '│  '}`, states, colorFormat);
+  });
 }
 
 function displayBadges(badges, colorFormat: ColorFormat = 'hex') {
@@ -731,7 +787,7 @@ function displayBadges(badges, colorFormat: ColorFormat = 'hex') {
         props.push({ key: 'padding', value: badge.padding });
       }
       if (badge.borderRadius && badge.borderRadius !== '0px') {
-        props.push({ key: 'radius', value: badge.borderRadius });
+        props.push({ key: 'radius', value: normalizeRadius(badge.borderRadius) });
       }
       if (badge.fontSize) {
         props.push({ key: 'font-size', value: badge.fontSize });
@@ -745,13 +801,14 @@ function displayBadges(badges, colorFormat: ColorFormat = 'hex') {
 
       // Display properties
       props.forEach((prop, propIndex) => {
-        const isLastProp = propIndex === props.length - 1;
+        const isLastProp = propIndex === props.length - 1 && !badge.states?.hover;
         const propBranch = isLastProp ? '└─' : '├─';
         console.log(
           chalk.dim(`│  ${variantIndent}${badgeIndent}${propBranch}`) + ' ' +
           chalk.dim(`${prop.key}: `) + `${prop.value}`
         );
       });
+      displayStates(`│  ${variantIndent}${badgeIndent}`, badge.states, colorFormat);
 
       displayedCount++;
     });
@@ -788,7 +845,7 @@ function displayInputs(inputs, colorFormat: ColorFormat = 'hex') {
       const branch = isLast ? '└─' : '├─';
       const indent = isLast ? '   ' : '│  ';
 
-      console.log(chalk.dim(`│  ${groupIndent}${branch}`) + ' ' + color.info(input.specificType));
+      console.log(chalk.dim(`│  ${groupIndent}${branch}`) + ' ' + color.info((input.types ?? [input.specificType]).join(', ')));
 
       // Display default state
       const defaultState = input.states.default;
@@ -808,16 +865,20 @@ function displayInputs(inputs, colorFormat: ColorFormat = 'hex') {
         defaultProps.push({ key: 'border', value: defaultState.border });
       }
 
+      if (renderableHeight(input.box)) {
+        defaultProps.push({ key: 'height', value: `${renderableHeight(input.box)}px` });
+      }
+
       if (defaultState.padding && defaultState.padding !== '0px') {
         defaultProps.push({ key: 'padding', value: defaultState.padding });
       }
 
       if (defaultState.borderRadius && defaultState.borderRadius !== '0px') {
-        defaultProps.push({ key: 'radius', value: defaultState.borderRadius });
+        defaultProps.push({ key: 'radius', value: normalizeRadius(defaultState.borderRadius) });
       }
 
       defaultProps.forEach((prop, propIndex) => {
-        const isLastProp = propIndex === defaultProps.length - 1 && !input.states.focus;
+        const isLastProp = propIndex === defaultProps.length - 1;
         const propBranch = isLastProp ? '└─' : '├─';
         console.log(
           chalk.dim(`│  ${groupIndent}${indent}│  ${propBranch}`) + ' ' +
@@ -825,45 +886,7 @@ function displayInputs(inputs, colorFormat: ColorFormat = 'hex') {
         );
       });
 
-      // Display focus state if available
-      if (input.states.focus) {
-        const focusState = input.states.focus;
-        console.log(chalk.dim(`│  ${groupIndent}${indent}└─`) + ' ' + color.info('Focus'));
-
-        const focusProps = [];
-
-        if (focusState.backgroundColor) {
-          focusProps.push({ key: 'bg', value: colorCell(focusState.backgroundColor, colorFormat) });
-        }
-
-        if (focusState.border) {
-          focusProps.push({ key: 'border', value: focusState.border });
-        }
-
-        if (focusState.borderColor) {
-          focusProps.push({ key: 'border-color', value: colorCell(focusState.borderColor, colorFormat) });
-        }
-
-        if (focusState.boxShadow && focusState.boxShadow !== 'none') {
-          const shortShadow = focusState.boxShadow.length > 40
-            ? focusState.boxShadow.substring(0, 37) + '...'
-            : focusState.boxShadow;
-          focusProps.push({ key: 'shadow', value: shortShadow });
-        }
-
-        if (focusState.outline && focusState.outline !== 'none') {
-          focusProps.push({ key: 'outline', value: focusState.outline });
-        }
-
-        focusProps.forEach((prop, propIndex) => {
-          const isLastProp = propIndex === focusProps.length - 1;
-          const propBranch = isLastProp ? '└─' : '├─';
-          console.log(
-            chalk.dim(`│  ${groupIndent}${indent}   ${propBranch}`) + ' ' +
-            chalk.dim(`${prop.key}: `) + `${prop.value}`
-          );
-        });
-      }
+      displayStates(`│  ${groupIndent}${indent}`, input.states, colorFormat);
     });
   };
 
@@ -928,43 +951,13 @@ function displayLinks(links, colorFormat: ColorFormat = 'hex') {
     // Display default state
     if (link.states && link.states.default) {
       const defaultState = link.states.default;
-      const hasHover = link.states.hover;
+      const hasStates = link.states.hover || link.states.focus || link.states.active;
       const hasDecoration = defaultState.textDecoration && defaultState.textDecoration !== 'none';
 
-      // Only show default state if there's decoration or hover state
-      if (hasDecoration || hasHover) {
-        console.log(chalk.dim(`│  ${linkIndent}├─`) + ' ' + color.info('Default'));
-
-        if (hasDecoration) {
-          const decorBranch = hasHover ? '├─' : '└─';
-          console.log(chalk.dim(`│  ${linkIndent}│  ${decorBranch}`) + ' ' + chalk.dim(`decoration: ${defaultState.textDecoration}`));
-        }
+      if (hasDecoration) {
+        console.log(chalk.dim(`│  ${linkIndent}${hasStates ? '├─' : '└─'}`) + ' ' + color.info('Default') + ' ' + chalk.dim('decoration: ') + defaultState.textDecoration);
       }
-
-      // Display hover state if available
-      if (hasHover) {
-        const hoverState = link.states.hover;
-        console.log(chalk.dim(`│  ${linkIndent}└─`) + ' ' + color.info('Hover'));
-
-        const hoverProps = [];
-
-        if (hoverState.color) {
-          hoverProps.push({ key: 'color', value: colorCell(hoverState.color, colorFormat) });
-        }
-
-        if (hoverState.textDecoration) {
-          hoverProps.push({ key: 'decoration', value: hoverState.textDecoration });
-        }
-
-        hoverProps.forEach((prop, propIndex) => {
-          const isLastProp = propIndex === hoverProps.length - 1;
-          const propBranch = isLastProp ? '└─' : '├─';
-          console.log(
-            chalk.dim(`│  ${linkIndent}   ${propBranch}`) + ' ' +
-            chalk.dim(`${prop.key}: `) + `${prop.value}`
-          );
-        });
-      }
+      displayStates(`│  ${linkIndent}`, link.states, colorFormat);
     } else {
       // Fallback for old format
       if (link.textDecoration && link.textDecoration !== 'none') {

@@ -4,6 +4,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/dembrandt.svg)](https://www.npmjs.com/package/dembrandt)
 [![license](https://img.shields.io/npm/l/dembrandt.svg)](https://github.com/dembrandt/dembrandt/blob/main/LICENSE)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-Drift%20Gate-2088FF?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/dembrandt-drift-gate)
+[![dembrandt/dembrandt MCP server](https://glama.ai/mcp/servers/dembrandt/dembrandt/badges/score.svg)](https://glama.ai/mcp/servers/dembrandt/dembrandt)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-me-pink?style=flat&logo=github-sponsors)](https://github.com/sponsors/dembrandt)
 
 Extract any website's design system in one command. Enforce it in CI.
@@ -16,24 +17,22 @@ Logo, colors, typography, spacing, borders, shadows, motion, components. W3C des
 
 ```bash
 npm install -g dembrandt
-dembrandt install-browser        # one-time: fetches the matching Chromium
 dembrandt dembrandt.com
 ```
 
-The browser step is required. dembrandt drives Chromium through `playwright-core`,
-which ships no browser binaries, so a fresh install has nothing to launch until you
-run it. Skipping it fails with `browser engine not available`.
+The first run downloads the matching Chromium once, into a shared Playwright cache.
+The MCP server does not: run `npx dembrandt install-browser` before its first extraction.
 
-Or use npx without installing: `npx dembrandt dembrandt.com`. The browser step applies
-here too: run `npx dembrandt install-browser` first. Browsers land in a shared
-Playwright cache, so either route only needs it once.
+Or use npx without installing: `npx dembrandt dembrandt.com`.
 
-Requires Node.js 18+
+Requires Node.js 20.10+
 
 Or install the MCP server straight into your editor and let the agent run it:
 
 [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](cursor://anysphere.cursor-deeplink/mcp/install?name=dembrandt&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImRlbWJyYW5kdCIsIm1jcCJdfQ==)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=dembrandt&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22dembrandt%22%2C%22mcp%22%5D%7D)
+
+Using an AI agent? [dembrandt-skills](https://github.com/dembrandt/dembrandt-skills) adds 46 UX and UI skills to it.
 
 ## What you get
 
@@ -43,7 +42,7 @@ Or install the MCP server straight into your editor and let the agent run it:
 - Borders (radius, widths, styles, colors)
 - Shadows
 - Motion (duration scale, easing curves, hover patterns per component type)
-- Components (buttons, badges, inputs, links)
+- Components (buttons, inputs, links, badges) with their measured hover, focus and pressed states
 - Breakpoints
 - Icons & frameworks
 
@@ -54,7 +53,7 @@ Playwright renders the page, dembrandt reads computed styles from the DOM, analy
 ```bash
 dembrandt dembrandt.com --shadcn        # shadcn/ui theme, observed slots only
 dembrandt dembrandt.com --dtcg          # W3C design tokens, for Style Dictionary or Tokens Studio
-dembrandt dembrandt.com --wcag          # WCAG 2.1 contrast on real DOM pairs
+dembrandt dembrandt.com --wcag          # WCAG 2.2 contrast on real DOM pairs
 ```
 
 Default is formatted terminal output only. Every flag below; the detailed
@@ -66,6 +65,7 @@ reference is **[docs/usage.md](docs/usage.md)**.
 |---|---|
 | `--dtcg` | W3C design tokens (DTCG) |
 | `--design-md` | DESIGN.md for AI agents |
+| `--dom` | Page structure as YAML for agents to rebuild from |
 | `--tailwind [path]` | Tailwind v4 `@theme` CSS |
 | `--shadcn [path]` | shadcn/ui theme, observed slots only |
 | `--html [path]` | Self-contained HTML report |
@@ -84,10 +84,9 @@ reference is **[docs/usage.md](docs/usage.md)**.
 | `--compare <baseline>` | Drift gate; exits 1 when tokens moved |
 | `--tokens <file>` | Check rendered colours, radii and font sizes against a W3C Design Tokens file; repeat for several |
 | `--max-off-token <n>` | With `--tokens`: exit 1 when more than N rendered values match no token |
-| `--tokens-report <path>` | With `--tokens`: Markdown summary with the nearest token per off-token value, wiki-ready |
+| `--tokens-report <path>` | With `--tokens`: Markdown summary with a close token per off-token value, when there is one, wiki-ready |
 | `--annotations <github\|azure>` | CI annotations for drift and off-token values; detected from the runner by default |
 | `--approve` | Accept the current run as the new baseline |
-| `--ai` | ML brand-primary prediction (experimental) |
 
 **Coverage**
 
@@ -107,10 +106,10 @@ reference is **[docs/usage.md](docs/usage.md)**.
 |---|---|
 | `--cookie <string>` | Reach pages behind a session |
 | `--cookie-file <path>` | JSON cookies, Playwright storageState (incl. localStorage and the sessionStorage block `--save-storage-state` adds), or Netscape cookies.txt |
-| `--basic-auth <user:pass>` | HTTP Basic for the browser context |
+| `--basic-auth <user:pass>` | HTTP Basic for the requested site, with or without `www`, and its `https` upgrade |
 | `--login` | Open a visible browser to sign in; press Enter when ready, then extract (interactive terminal only) |
 | `--save-storage-state <path>` | With `--login`, save the signed-in session (cookies, localStorage, sessionStorage) to a file; reuse it later with `--cookie-file`, also in CI |
-| `--header <string>` | Any extra request header, repeat for several |
+| `--header <string>` | Extra request header for the requested site only, repeat for several. Not sent by service workers, popups or WebSockets, nor in Firefox by streams, media or redirects other than the requested URL's own; Firefox also holds each response in memory |
 | `--no-headed-fallback` | Never open a visible browser on a failed navigation; for batch runs |
 | `--user-agent <string>` | Custom user agent |
 | `--locale <string>` | Locale for the fingerprint |
@@ -125,7 +124,7 @@ reference is **[docs/usage.md](docs/usage.md)**.
 Extract a preview deployment, compare against a committed baseline, fail the job when tokens moved:
 
 ```yaml
-- uses: dembrandt/dembrandt@v0.39.2
+- uses: dembrandt/dembrandt@v0.49.0
   with:
     url: https://preview.example.com
     baseline: .dembrandt/baseline.json
@@ -165,15 +164,15 @@ Or add to your project's `.mcp.json`:
 }
 ```
 
-Available tools include `get_design_tokens`, `get_color_palette`, `get_typography`, `get_component_styles`, `get_surfaces`, `get_spacing`, and `get_brand_identity`, plus pure analysis tools (`compute_drift`, `get_findings`, `export_dtcg`, `generate_design_md`, `render_report`) and job-control tools.
+Available tools include `get_design_tokens`, `get_color_palette`, `get_typography`, `get_component_styles`, `get_surfaces`, `get_spacing`, `get_motion`, `get_brand_identity`, and `get_page_structure` (the page as YAML, as `--dom` writes it), plus pure analysis tools (`compute_drift`, `get_findings`, `export_dtcg`, `export_tailwind`, `export_shadcn`, `check_tokens`, `validate_dtcg`, `check_contrast`, `check_robots`, `generate_design_md`, `render_report`) and job-control tools. One run answers every extraction tool: pass its `job_id` instead of the URL.
 
-Extraction tools accept `slow`, `mobile`, `darkMode`, `wcag`, `cookie`, `cookieFile`, `basicAuth` and `header` (for authenticated pages), `userAgent`, and `noSandbox` (Docker and most CI containers). Interactive `--login` stays CLI-only. Set `pages` above 1 to crawl and merge several pages, which produces a markedly stronger token set than one page; `paths` names them explicitly and `sitemap` discovers them from sitemap.xml.
+Extraction tools accept `slow`, `mobile`, `darkMode`, `cookie`, `cookieFile`, `basicAuth` and `header` (for authenticated pages), `userAgent`, and `noSandbox` (Docker and most CI containers). `cookieFile` reads a local file, so the server accepts it only when its config sets `DEMBRANDT_MCP_ALLOW_COOKIE_FILE=1`. Interactive `--login` stays CLI-only. Set `pages` above 1 to crawl and merge several pages, which produces a markedly stronger token set than one page; `paths` names them explicitly and `sitemap` discovers them from sitemap.xml.
 
-Extraction returns a `job_id`. Poll it with `get_job_status`, then hand that same id to the pure tools instead of passing the extraction back as an argument:
+Extraction returns a `job_id`. Wait on it with `get_job_status` and `wait_seconds`, then hand that same id to the pure tools instead of passing the extraction back as an argument. The status leaves the extraction out, since it runs to hundreds of kilobytes; `include_result: true` returns it:
 
 ```
 get_design_tokens(url: "example.com", pages: 5)  ->  job_id
-get_job_status(job_id)                           ->  tokens
+get_job_status(job_id, wait_seconds: 50)         ->  completed
 get_findings(job_id)                             ->  contrast and consistency issues
 export_dtcg(job_id)                              ->  W3C design tokens
 ```
@@ -215,13 +214,20 @@ Dembrandt does not host, redistribute, or claim rights to any third-party brand 
 
 ## Sponsors
 
-The CLI is MIT-licensed and free. Sponsorship funds the enforcement layer: a committed project-level token baseline, `--compare` and the ingest API for CI/CD drift gates, and the App platform (snapshot history, team drift dashboard, alerts to Slack, Linear, and GitHub).
-
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-me-pink?style=flat&logo=github-sponsors)](https://github.com/sponsors/dembrandt)
-
 <!-- sponsors -->
-<!-- Backer ($25+) and Lead sponsor ($500+) logos appear here. -->
+<!-- Backer ($25+) names, Partner ($150+) and Lead sponsor ($500+) logos appear here. -->
+
+**Lead sponsor**
+
+<a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=dembrandt">
+  <img src="https://raw.githubusercontent.com/dembrandt/dembrandt/main/docs/images/sponsors/byteful.svg" alt="Byteful" height="48">
+</a>
+
+Byteful supplies ethical residential, mobile, ISP, and datacenter proxies, plus scraping and AI automation tools.<br>
+Use code `DEMBRANDT10` for 10% off residential proxies.
 <!-- sponsors -->
+
+<sub>Your logo here: [Lead sponsor](https://github.com/sponsors/dembrandt/sponsorships?tier_id=625365) puts your logo and one line first in this section, and your logo on dembrandt.com.</sub>
 
 ## Documentation
 
@@ -239,4 +245,4 @@ Open an [Issue](https://github.com/dembrandt/dembrandt/issues) or PR.
 
 @thevangelist
 
-MIT. Do whatever you want with it.
+MIT. Do whatever you want with it. Have fun. Be respectful.

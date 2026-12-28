@@ -10,7 +10,7 @@
 import { program, Option, InvalidArgumentError } from "commander";
 import chalk from "chalk";
 import ora from "ora";
-import { loadBrowserEngines, PlaywrightMissingError, isMissingBrowserBinary } from "./lib/browser.js";
+import { loadBrowserEngines, PlaywrightMissingError, isMissingBrowserBinary, connectCdp } from "./lib/browser.js";
 import { extractBranding } from "./lib/extractors/index.js";
 import { displayResults, terminalLink } from "./lib/formatters/terminal.js";
 import { COLOR_FORMATS, isColorFormat } from "./lib/colors.js";
@@ -25,17 +25,20 @@ import { resolveCompare } from "./lib/compare.js";
 import { emitDriftAnnotations, conformanceAnnotations, detectCiSystem } from "./lib/ci-annotations.js";
 import { checkConformance, commitFromEnv, parseTokenFile } from "./lib/token-conformance.js";
 import { generateConformanceMd } from "./lib/formatters/conformance-md.js";
-import { parseSitemap, computePagesRequested } from "./lib/discovery.js";
+import { parseSitemap, computePagesRequested, redirectedOffSite } from "./lib/discovery.js";
 import { mergeResults } from "./lib/merger.js";
 import { writeFileSync, mkdirSync, readFileSync } from "fs";
 import { join, dirname, resolve } from "path";
 import { fileURLToPath } from "url";
-import { checkAgainstRules, fetchRobotsRules, filterAllowedUrls, robotsAgentFor, robotsVerdict, type RobotsRules } from "./lib/robots.js";
+import { checkAgainstRules, fetchRobotsRules, filterAllowedUrls, robotsAgentFor, robotsVerdict, withScheme, type RobotsRules } from "./lib/robots.js";
 import { EXIT, classifyError } from "./lib/exit-codes.js";
-import { activeFlags, pathSummary } from "./lib/run-summary.js";
+import { activeFlags, analysisCounts, pathSummary } from "./lib/run-summary.js";
+import { count } from "./lib/plural.js";
 import { consumeCloudHint } from "./lib/cli-state.js";
 import { installBrowsers, bundledPlaywrightVersion } from "./lib/install-browser.js";
-import { guardWarnings, loginNeedsTtyError, voiceNeedsOutputFile } from "./lib/cli-guards.js";
+import { takeDom } from "./lib/dom/sidecar.js";
+import { launchProxy } from "./lib/upstream-proxy.js";
+import { apiKeyError, guardWarnings, loginNeedsTtyError, voiceNeedsOutputFile } from "./lib/cli-guards.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const { version } = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
@@ -60,6 +63,8 @@ function spinnerOptions(useStderr = false) {
   const stream = useStderr ? process.stderr : process.stdout;
   return { stream, isEnabled: Boolean(stream.isTTY) && !process.env.CI };
 }
+
+const outputDomain = (u: string) => new URL(u).hostname.replace("www.", "");
 
 program
   .name("dembrandt")
@@ -104,11 +109,12 @@ program
   .option("--screenshot <path>", "Save a viewport screenshot of the page (not full-page)")
   // Internal, undocumented flag. Hidden from --help; not part of the product surface.
   .addOption(new Option("--teach").hideHelp())
+  .option("--dom", "Page structure as YAML for agents to rebuild from (output/<domain>/dom.yaml)")
   // Hidden until the role set is validated: an undocumented opt-in flag has no
   // consumers, so roles can still be cut without a breaking contract change.
   .addOption(new Option("--voice").hideHelp())
-  .option("--ai", "Use ML model to predict brand primary color (experimental)")
-  .option("--wcag", "Analyze WCAG contrast ratios between palette colors")
+  .addOption(new Option("--ai").hideHelp())
+  .option("--wcag", "Analyze WCAG contrast of the text and background pairs rendered on the page")
   .option("--crawl [n]", "Auto-discover and extract up to N pages via DOM links (default: 5); combine with --sitemap to use sitemap discovery instead", (v: any) => {
     if (v === undefined || v === true) return 5;
     const n = parseInt(v, 10);
@@ -118,10 +124,10 @@ program
   .option("--sitemap", "Discover pages from sitemap.xml instead of DOM links; use alone or combine with --crawl to set page limit")
   .option("--cookie <string>", "Cookie string for authenticated pages, e.g. \"session=abc; token=xyz\"")
   .option("--cookie-file <path>", "Cookie export for authenticated pages: JSON array, Playwright storageState (cookies + localStorage), or Netscape cookies.txt")
-  .option("--basic-auth <user:password>", "HTTP Basic credentials for the browser context, e.g. \"staging:secret\"")
+  .option("--basic-auth <user:password>", "HTTP Basic credentials for the requested site only, e.g. \"staging:secret\"")
   .option("--login", "Open a visible browser to sign in; press Enter when ready, then continue extraction (interactive terminal only)")
   .option("--save-storage-state <path>", "With --login, save the signed-in session to a file for later runs via --cookie-file")
-  .option("--header <string>", "Extra HTTP header, e.g. \"Authorization: Bearer eyJ...\"; repeat the flag for several", (v: string, all: string[] = []) => [...all, v])
+  .option("--header <string>", "Extra HTTP header for the requested site only, e.g. \"Authorization: Bearer eyJ...\"; repeat the flag for several", (v: string, all: string[] = []) => [...all, v])
   .option("--stealth", "Enable anti-detection: navigator spoofing, human mouse simulation, randomized fingerprint (use only when authorized)")
   .option("--user-agent <string>", "Custom user agent string")
   .option("--locale <string>", "Browser locale for fingerprint, e.g. en-GB, fi-FI; affects content only if the site reacts to Accept-Language (default: en-US)")
@@ -130,13 +136,10 @@ program
   .option("--key <string>", "Dembrandt API key for syncing extractions to your account (falls back to DEMBRANDT_KEY env var)")
   .option("--screen-size <WxH>", "Physical screen resolution to report, e.g. 1920x1080 (default: 1920x1080)")
   .action(async (input, paths, opts) => {
-    let url = input;
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      url = "https://" + url;
-    }
+    const url = withScheme(input);
 
     // Resolve API key: --key flag takes precedence over env var
-    const apiKey: string | undefined = opts.key ?? process.env.DEMBRANDT_KEY;
+    const apiKey: string | undefined = (opts.key ?? process.env.DEMBRANDT_KEY)?.trim();
 
     const voiceWritesOutput: boolean = voiceNeedsOutputFile(opts, !!apiKey);
 
@@ -144,6 +147,11 @@ program
     const loginError = loginNeedsTtyError(opts, Boolean(process.stdin.isTTY));
     if (loginError) {
       console.error(color.error(`✖ ${loginError}`));
+      process.exit(EXIT.RUNTIME);
+    }
+    const keyError = apiKeyError(apiKey);
+    if (keyError) {
+      console.error(color.error(`✖ ${keyError}`));
       process.exit(EXIT.RUNTIME);
     }
 
@@ -205,6 +213,7 @@ program
     try {
       let useHeaded = !!opts.login;
       let result;
+      let domYaml: string | undefined;
       // The browser is installed at most once per run. Without this a install
       // that succeeds but still cannot launch would loop on the same download.
       let browserInstallTried = false;
@@ -228,12 +237,13 @@ program
             throw new Error("BROWSER_CDP_ENDPOINT is only supported with --browser chromium.");
           }
           spinner.text = "Connecting over CDP...";
-          browser = await browserType.connectOverCDP(process.env.BROWSER_CDP_ENDPOINT);
+          browser = await connectCdp(browserType, process.env.BROWSER_CDP_ENDPOINT);
         } else {
           try {
             browser = await browserType.launch({
               headless: !useHeaded,
               args: launchArgs,
+              proxy: launchProxy(),
             });
           } catch (launchErr) {
             // playwright-core is a hard dependency so the *module* always
@@ -252,7 +262,7 @@ program
               if (!browserInstallTried) {
                 browserInstallTried = true;
                 spinner.stop();
-                console.log(
+                console.error(
                   chalk.dim(`No ${engine} for playwright-core ${bundledPlaywrightVersion()} yet. Installing it once, then continuing.`)
                 );
                 if (installBrowsers([engine]) === 0) {
@@ -296,9 +306,11 @@ program
             acceptLanguage: opts.acceptLanguage,
             screenSize: opts.screenSize,
             teach: opts.teach,
+            dom: opts.dom,
             browser: opts.browser,
             _version: version,
           });
+          domYaml = takeDom(result);
 
           // A redirect can land on another origin, whose robots.txt is a
           // different file and has not been consulted for this page yet.
@@ -424,6 +436,7 @@ program
                   cookie: opts.cookie,
                   cookieFile: opts.cookieFile,
                   basicAuth: opts.basicAuth,
+                  authUrl: url,
                   header: opts.header,
                   screenSize: opts.screenSize,
                   wcag: opts.wcag,
@@ -436,6 +449,10 @@ program
                   browser: opts.browser,
                 });
                 delete pageResult._discoveredLinks;
+                if (redirectedOffSite(pageResult.url, pageUrl, result.url)) {
+                  if (!opts.jsonOnly) spinner.warn(`Skipping ${new URL(pageUrl).pathname}: it redirected to ${new URL(pageResult.url).host || pageResult.url}`);
+                  continue;
+                }
                 allResults.push(pageResult);
               } catch (err) {
                 if (!opts.jsonOnly) spinner.warn(`Skipping ${pageUrl}: ${String(err?.message || err).slice(0, 80)}`);
@@ -469,10 +486,7 @@ program
           if (useHeaded || process.env.BROWSER_CDP_ENDPOINT) throw err;
           if (opts.headedFallback === false || process.env.DEMBRANDT_NO_HEADED_FALLBACK === "1") throw err;
 
-          if (
-            err.message.includes("Timeout") ||
-            err.message.includes("net::ERR_")
-          ) {
+          if (classifyError(err).exit === EXIT.TIMEOUT) {
             spinner.warn(
               "Navigation failed → retrying with visible browser"
             );
@@ -488,25 +502,7 @@ program
 
       console.log();
 
-      // ML primary prediction (--ai flag, experimental)
-      if (opts.ai && result.colors?.palette?.length) {
-        try {
-          const { predictPrimary, modelMeta } = await import('./lib/ml/runtime.js');
-          const meta = modelMeta();
-          const prediction = await predictPrimary(result as any);
-          if (prediction) {
-            result.colors.semantic = result.colors.semantic ?? {};
-            result.colors.semantic.primary = prediction.hex;
-            if (!opts.jsonOnly) {
-              const acc = meta?.metrics?.leave_one_site_out_top1;
-              const accStr = acc != null ? ` · ${(acc * 100).toFixed(0)}% acc` : '';
-              console.error(chalk.dim(`  ⚡ ML primary → ${prediction.hex} (score ${prediction.score.toFixed(2)}${accStr})`));
-            }
-          }
-        } catch (e: any) {
-          if (!opts.jsonOnly) console.error(chalk.dim(`  ⚡ ML skipped: ${e.message}`));
-        }
-      }
+      if (opts.ai) console.error(chalk.dim('  --ai was removed in 0.48.0 and does nothing; the primary colour is elected as without it.'));
 
       // Pull the internal payload off the result before it can reach stdout or
       // the normal saved output, and write it to its own sidecar.
@@ -514,7 +510,7 @@ program
       delete (result as any)._teach;
       if (opts.teach && teachData) {
         try {
-          const tDomain = new URL(url).hostname.replace("www.", "");
+          const tDomain = outputDomain(url);
           const tStamp = new Date().toISOString().replace(/[:.]/g, "-").split(".")[0];
           const tDir = join(process.cwd(), "output", tDomain);
           mkdirSync(tDir, { recursive: true });
@@ -526,6 +522,8 @@ program
 
       // Convert to W3C format if requested
       const outputData = opts.dtcg ? toDtcgTokens(result) : result;
+      const skippedColors = opts.dtcg ? outputData.$extensions['com.dembrandt'].skippedColors : null;
+      if (skippedColors) console.error(chalk.yellow(`  ⚠ Left out of the DTCG file, could not be read as colors: ${skippedColors.join(', ').replace(/[^\x20-\x7e]/g, '')}`));
 
       // Collect "saved to" notices and print them after the results below
       const savedNotices = [];
@@ -533,7 +531,7 @@ program
 
       if (opts.saveOutput || opts.dtcg || voiceWritesOutput) {
         try {
-          const domain = new URL(url).hostname.replace("www.", "");
+          const domain = outputDomain(url);
           const timestamp = new Date()
             .toISOString()
             .replace(/[:.]/g, "-")
@@ -569,7 +567,7 @@ program
       // Generate PDF brand guide
       if (opts.brandGuide) {
         try {
-          const pdfDomain = new URL(url).hostname.replace("www.", "");
+          const pdfDomain = outputDomain(url);
           const now = new Date();
           const pdfDate = now.toISOString().slice(0, 10);
           const pdfTime = `${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`;
@@ -598,7 +596,7 @@ program
       // Generate DESIGN.md
       if (opts.designMd) {
         try {
-          const mdDomain = new URL(url).hostname.replace("www.", "");
+          const mdDomain = outputDomain(url);
           const mdDir = join(process.cwd(), "output", mdDomain);
           mkdirSync(mdDir, { recursive: true });
           const mdPath = join(mdDir, "DESIGN.md");
@@ -626,7 +624,7 @@ program
       ) => {
         if (flag === undefined) return;
         try {
-          const domain = new URL(url).hostname.replace("www.", "");
+          const domain = outputDomain(url);
           let target: string;
           if (typeof flag === "string") {
             target = resolve(process.cwd(), flag);
@@ -650,18 +648,12 @@ program
       writeEmitter(opts.tailwind, "theme.css", "Tailwind theme", "--tailwind", () =>
         generateTailwindTheme(result, { version }));
 
-      // Compare against a baseline: a local file (free, offline) or an App
-      // baseline id (platform). resolveCompare dispatches on file-vs-id.
+      if (domYaml) writeEmitter(opts.dom, "dom.yaml", "DOM", "--dom", () => domYaml);
+
       let driftReport;
       if (opts.compare) {
         try {
-          // The App endpoint for baseline-id compares comes from .dembrandtrc.
-          let apiBase;
-          try {
-            const rc = JSON.parse(readFileSync(join(process.cwd(), ".dembrandtrc"), "utf-8"));
-            if (typeof rc.endpoint === "string") apiBase = rc.endpoint;
-          } catch { /* no .dembrandtrc, or unreadable — use the default */ }
-          const { report, source, mode } = await resolveCompare(opts.compare, result, apiBase ? { api: apiBase } : {});
+          const { report, source, mode } = await resolveCompare(opts.compare, result);
           driftReport = report;
           const verdict = report.status === "drift"
             ? color.warning(`drift ${report.score} (threshold ${report.threshold})`)
@@ -675,35 +667,23 @@ program
           for (const w of report.warnings ?? []) {
             savedNotices.push(color.warning(`! ${w}`));
           }
-          // --approve: accept the current extraction as the new baseline.
-          // Only local files can be overwritten; App baseline ids are read-only.
           if (opts.approve) {
-            if (mode === "local") {
-              writeFileSync(resolve(process.cwd(), source), JSON.stringify(result, null, 2));
-              savedNotices.push(
-                chalk.dim(`✓ Baseline accepted (--approve): ${color.info(source)}`)
-              );
-              // Accepted — pass the run regardless of drift.
-            } else {
-              savedNotices.push(
-                color.warning("! --approve only updates local baseline files, not App baseline ids — drift stands.")
-              );
-              if (report.status === "drift") process.exitCode = EXIT.DRIFT;
-            }
+            writeFileSync(resolve(process.cwd(), source), JSON.stringify(result, null, 2));
+            savedNotices.push(chalk.dim(`✓ Baseline accepted (--approve): ${color.info(source)}`));
           } else if (report.status === "drift") {
             // CI gate: drift fails the run, but the report still writes first.
             process.exitCode = EXIT.DRIFT;
           }
           // A compare where every category was degraded proved nothing. Same
           // rule as an unreadable baseline: "check broke, investigate" (exit
-          // RUNTIME), never a silent pass. An explicit --approve of a local
-          // baseline still wins: the user chose to accept this extraction.
-          if (report.inconclusive && !(opts.approve && mode === "local") && process.exitCode === undefined) {
+          // RUNTIME), never a silent pass. An explicit --approve still wins:
+          // the user chose to accept this extraction.
+          if (report.inconclusive && !opts.approve && process.exitCode === undefined) {
             process.exitCode = EXIT.RUNTIME;
           }
           // Under GitHub Actions, surface a failing drift gate inline on the PR
           // via workflow-command annotations (DEM-83). No-op locally. Gated on
-          // the gate actually failing, so an --approve'd local baseline (which
+          // the gate actually failing, so an --approve'd baseline (which
           // passes despite a drift report) emits nothing.
           if (process.exitCode === EXIT.DRIFT && !opts.jsonOnly) emitDriftAnnotations(report, undefined, undefined, opts.annotations);
         } catch (err) {
@@ -717,14 +697,16 @@ program
 
       if (opts.tokens?.length) {
         try {
-          const tokens = opts.tokens.flatMap((p: string) => parseTokenFile(readFileSync(resolve(process.cwd(), p), "utf-8"), p));
+          const unreadable: string[] = [];
+          const tokens = opts.tokens.flatMap((p: string) => parseTokenFile(readFileSync(resolve(process.cwd(), p), "utf-8"), p, (name) => unreadable.push(name)));
+          if (unreadable.length > 0) savedNotices.push(color.warning(`⟂ ${count(unreadable.length, 'colour token')} could not be read: ${unreadable.slice(0, 5).join(', ')}`));
           const report = checkConformance(result, tokens, { commit: commitFromEnv() });
           result.tokenConformance = report;
           const over = opts.maxOffToken !== undefined && report.offToken.length > opts.maxOffToken;
           const verdict = over
-            ? color.warning(`${report.offToken.length} off-token values, limit ${opts.maxOffToken}`)
-            : color.accent(`${report.offToken.length} off-token values`);
-          savedNotices.push(chalk.dim(`⟂ Tokens: ${verdict} across ${report.categories.color.checked} colours, ${report.categories.radius.checked} radii, ${report.categories.fontSize.checked} font sizes`));
+            ? color.warning(`${count(report.offToken.length, 'off-token value')}, limit ${opts.maxOffToken}`)
+            : color.accent(count(report.offToken.length, 'off-token value'));
+          savedNotices.push(chalk.dim(`⟂ Tokens: ${verdict} across ${count(report.categories.color.checked, 'colour')}, ${count(report.categories.radius.checked, 'radius', 'radii')}, ${count(report.categories.fontSize.checked, 'font size')}`));
           for (const row of report.offToken.slice(0, 5)) {
             savedNotices.push(chalk.dim(`  ${row.category} ${row.value} ×${row.count}${row.nearest ? ` nearest ${row.nearest.name} (${row.nearest.value})` : ""}`));
           }
@@ -746,7 +728,7 @@ program
       // Generate self-contained HTML report
       if (opts.html !== undefined) {
         try {
-          const htmlDomain = new URL(url).hostname.replace("www.", "");
+          const htmlDomain = outputDomain(url);
           let htmlPath;
           if (typeof opts.html === "string") {
             htmlPath = resolve(process.cwd(), opts.html);
@@ -829,11 +811,12 @@ program
       // Output to terminal
       const summaryLine =
         color.accent('✨ Analysis summary: ') +
-        chalk.dim(
-          `${result.colors?.palette?.length ?? 0} colors, ` +
-          `${result.typography?.styles?.length ?? 0} text styles, ` +
-          `${result.breakpoints?.length ?? 0} breakpoints.`
-        );
+        chalk.dim(analysisCounts({
+          colors: result.colors?.palette?.length,
+          colourVariables: Object.keys(result.colors?.cssVariables ?? {}).length,
+          textStyles: result.typography?.styles?.length,
+          breakpoints: result.breakpoints?.length,
+        }));
 
       // Surface what shaped this run (DEM-99) — active flags and merged paths —
       // so the summary confirms what was asked for, not just what was extracted.

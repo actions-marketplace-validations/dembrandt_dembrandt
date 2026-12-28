@@ -1,6 +1,5 @@
 import chalk from 'chalk';
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
 import { color } from '../formatters/theme.js';
 import { discoverLinks } from '../discovery.js';
 import { extractLogo, extractSiteName } from './logo.js';
@@ -10,12 +9,20 @@ import { extractTypography } from './typography.js';
 import { extractSpacing, extractBorderRadius, extractBorders, extractShadows } from './spacing.js';
 import { extractButtonStyles, extractInputStyles, extractLinkStyles, extractBadgeStyles } from './components.js';
 import { detectFrameworks, detectIconSystem, watchTechSources } from '../tech/index.js';
+import { measureComponentStates } from './component-states.js';
+import { findControls, pointerAway, sampleInteractive, saveScroll, transitionsSettled, uncover } from './interactive-sample.js';
 import { extractBreakpoints, extractGradients, extractMotion, extractMotionStatic, FREEZE_STYLE_ID } from './breakpoints.js';
 import { extractTeach } from './teach.js';
+import { readDom } from '../dom/read.js';
+import { toDomYaml } from '../dom/snapshot.js';
+import { attachDom } from '../dom/sidecar.js';
 import { extractWcagPairs, bindContrastToPalette } from './colors.js';
 import { SCHEMA_VERSION } from '../version.js';
 import { hslChroma } from '../colors.js';
-import { buildContextOptions, describeContext, parseCookies, parseScreenSize, DEFAULT_LOCALE } from './context-config.js';
+import { followPrimary, settlePrimary } from './primary.js';
+
+const onPage = <T>(buttons: T[]): T[] => buttons.filter((button) => (button as { source?: string }).source !== 'frame');
+import { buildContextOptions, describeContext, parseCookies, parseHeader, parseScreenSize, DEFAULT_LOCALE } from './context-config.js';
 import {
   loadAuthSession,
   mergeSessionCookies,
@@ -27,14 +34,27 @@ import {
   sessionRedirectWarning,
   readSessionStorage,
   serializeStorageState,
+  writeSessionFile,
   sessionStorageInitScript,
   type AuthSession,
 } from './auth-session.js';
 import { guardExtractor } from './guard.js';
-import { dismissConsent } from './consent.js';
+import { throwIfBlocked } from './block-page.js';
+import { dismissConsent, removeConsent } from './consent.js';
+import { extractCards, extractNavigation } from './surfaces.js';
+import { extractSections } from './sections.js';
+import { extractControls } from './controls.js';
+import { blockFormSubmits, watchForms } from './submit-guard.js';
+import { switchToDark } from './color-scheme.js';
+import { stayOnPage } from './stay-on-page.js';
 import type { Browser, Page } from 'playwright';
 import type { ExtractOptions, BrandingResult, Spinner, ExtractorError, WcagPair } from '../types.js';
 import type { VoiceResult } from '../voice/index.js';
+import { setFailedNavigation, trackNavigation } from './failed-navigation.js';
+import { authOrigins, authScopeWarning, credentialUrlFor, scopeHeaders } from './auth-scope.js';
+import { pageIsLocal } from '../public-fetch.js';
+import { isFinished, waitForSettled, type ReadinessPhase } from '../readiness.js';
+import { count } from '../plural.js';
 
 // Gaussian noise via Box-Muller
 function gaussian(mean = 0, std = 1) {
@@ -68,40 +88,6 @@ function velocityProfile(t: number, overshootProb = 0.3): number {
 
 // Sleep helper
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-
-/**
- * Adaptive readiness: resolve as soon as the page is actually settled — network
- * quiet, web fonts loaded, and the DOM done mutating — instead of always waiting
- * a fixed cap. Falls back to the cap on any failure, so the worst case matches a
- * fixed wait while typical pages finish in a fraction of the time. Every error
- * is swallowed: readiness is best-effort and must never abort extraction.
- */
-async function waitForSettled(page: Page, capMs: number, quietMs = 500) {
-  const start = Date.now();
-  try { await page.waitForLoadState("networkidle", { timeout: capMs }); } catch {}
-  // fonts.ready resolves only when no face is loading; a hung font request
-  // would stall it past every cap, so race it against the remaining budget.
-  try {
-    await Promise.race([
-      page.evaluate(() => document.fonts?.ready ?? null),
-      new Promise((r) => setTimeout(r, Math.max(250, capMs - (Date.now() - start)))),
-    ]);
-  } catch {}
-  const remaining = Math.max(250, capMs - (Date.now() - start));
-  try {
-    await page.evaluate(({ quietMs, remaining }) => new Promise<void>((resolve) => {
-      const target = document.body || document.documentElement;
-      if (!target) return resolve();
-      let quiet;
-      const finish = () => { try { obs.disconnect(); } catch {} resolve(); };
-      const obs = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(finish, quietMs); });
-      obs.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
-      quiet = setTimeout(finish, quietMs);       // already quiet -> resolve after one window
-      setTimeout(finish, remaining);             // hard cap
-    }), { quietMs, remaining });
-  } catch {}
-  return Date.now() - start;
-}
 
 async function simulateHumanMouse(page: Page) {
   const vw = 1920, vh = 1080;
@@ -298,6 +284,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
   // let: escalates to the --slow budget automatically, see main-content wait below.
   let timeoutMultiplier = options.slow ? 3 : 1;
   const timeouts = [];
+  const readiness: Partial<Record<"hydration" | "stabilization", ReadinessPhase>> = {};
   const degraded: string[] = []; // post-extraction stages that failed but did not abort the run
   const extractorErrors: ExtractorError[] = []; // scoped failures of the parallel extractors
 
@@ -314,8 +301,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
   const locale = options.locale || DEFAULT_LOCALE;
   const { width: screenW, height: screenH } = parseScreenSize(options.screenSize);
 
+  const authUrl = options.authUrl ?? url;
+  const origins = authOrigins(authUrl);
+  const credentialUrl = credentialUrlFor(url, authUrl);
+  const scopedHeaders = parseHeader(options.header);
   const fileSession: AuthSession = options.cookieFile
-    ? loadAuthSession(options.cookieFile, url)
+    ? loadAuthSession(options.cookieFile, credentialUrl)
     : (options.storageState
       ? { cookies: [], storageState: options.storageState, sessionStorage: [] }
       : emptyAuthSession());
@@ -333,7 +324,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       ...(httpCredentials ? { httpCredentials } : {}),
       ...(fileSession.storageState ? { storageState: fileSession.storageState } : {}),
     },
-    browser.browserType().name(),
+    origins,
   );
 
   const context = await browser.newContext(contextOptions as Parameters<Browser['newContext']>[0]);
@@ -350,8 +341,10 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     }
   };
 
+  const goto = await closingOnError(scopeHeaders(context, scopedHeaders, origins, browser.browserType().name()));
+
   // storageState already applied its cookies; file-only cookies merge over --cookie.
-  const cliCookies = parseCookies(options.cookie, url);
+  const cliCookies = parseCookies(options.cookie, credentialUrl);
   const fileCookies = fileSession.storageState ? [] : fileSession.cookies;
   const extraCookies = options.sessionCookies ?? [];
   const cookiesToAdd = mergeSessionCookies(
@@ -470,7 +463,15 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
   }
 
   const page = await closingOnError(context.newPage());
+  const failedUrl = trackNavigation(page);
+  const warnIfOffSite = () => {
+    const unsent = authScopeWarning(page.url(), origins, !!httpCredentials || Object.keys(scopedHeaders).length > 0);
+    if (!unsent || sessionWarnings.includes(unsent)) return;
+    sessionWarnings.push(unsent);
+    console.log(color.warning(`  ! Session: ${unsent}`));
+  };
   await watchTechSources(page).catch(() => {});
+  await watchForms(page).catch(() => {});
 
   // Track font requests to identify self-hosted custom fonts
   const fontRequests = new Set<string>();
@@ -500,7 +501,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       spinner.text = `Navigating to ${url} (attempt ${attempts}/${maxAttempts})...`;
       try {
         const initialUrl = url;
-        const navigationResponse = await page.goto(url, {
+        const navigationResponse = await goto(page, url, {
           waitUntil: "domcontentloaded",
           timeout: (options.navigationTimeout || 20000) * timeoutMultiplier,
         });
@@ -540,7 +541,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
               origin: new URL(p.url()).origin,
               sessionStorage: await p.evaluate(readSessionStorage).catch(() => []),
             })));
-            writeFileSync(options.saveStorageState, serializeStorageState(state, perTab));
+            writeSessionFile(options.saveStorageState, serializeStorageState(state, perTab));
             log(color.success(`  ✓ Storage state saved to ${options.saveStorageState}`));
           }
         }
@@ -549,7 +550,8 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         try {
           await page.waitForFunction(
             () => document.body && document.body.children.length > 0,
-            { timeout: (options.navigationTimeout || 20000) * timeoutMultiplier }
+            undefined,
+            { timeout: Math.min((options.navigationTimeout || 20000) * timeoutMultiplier, 30000) }
           );
           spinner.stop();
           log(color.success(`  ✓ Body content rendered`));
@@ -560,9 +562,9 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         }
 
         spinner.start("Waiting for SPA hydration...");
-        const elapsed = await waitForSettled(page, 8000 * timeoutMultiplier);
+        readiness.hydration = await waitForSettled(page, 8000 * timeoutMultiplier);
         spinner.stop();
-        log(color.success(`  ✓ Hydration settled (${(elapsed / 1000).toFixed(1)}s)`));
+        log(color.success(`  ✓ Hydration settled (${(readiness.hydration.ms / 1000).toFixed(1)}s)`));
 
         spinner.start("Waiting for main content...");
         // Framework-agnostic: any sizable rendered block, not a specific selector list.
@@ -574,20 +576,23 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
           if (style.visibility === 'hidden' || style.display === 'none' || parseFloat(style.opacity) === 0) return false;
           return true;
         });
+        const finishedLocally = pageIsLocal(page.url()) && isFinished(readiness.hydration);
         try {
-          await page.waitForFunction(hasRenderedContent, { timeout: 10000 * timeoutMultiplier });
+          await page.waitForFunction(hasRenderedContent, undefined, { timeout: 10000 * timeoutMultiplier });
           spinner.stop();
           log(color.success(`  ✓ Main content detected`));
         } catch {
           spinner.stop();
-          if (timeoutMultiplier === 1) {
+          if (finishedLocally) {
+            log(color.success(`  ✓ Small page, already finished`));
+          } else if (timeoutMultiplier === 1) {
             timeoutMultiplier = 3;
             console.log(color.warning(`  ! Main content slow to render, switching to --slow-equivalent timeouts for the rest of this run...`));
           } else {
             console.log(color.warning(`  ! Main content still slow, giving it one more moment...`));
           }
-          try {
-            await page.waitForFunction(hasRenderedContent, { timeout: 10000 * timeoutMultiplier });
+          if (!finishedLocally) try {
+            await page.waitForFunction(hasRenderedContent, undefined, { timeout: 10000 * timeoutMultiplier });
             log(color.success(`  ✓ Main content detected on retry`));
           } catch {
             console.log(color.warning(`  ! Main content timeout (continuing)`));
@@ -601,6 +606,8 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
 
         spinner.start("Scrolling page to trigger lazy content...");
         await page.evaluate(async () => {
+          const root = document.documentElement.style;
+          root.setProperty('scroll-behavior', 'auto', 'important');
           const scrollStep = 600;
           const maxHeight = Math.min(document.body.scrollHeight, 30000);
           let y = 0;
@@ -610,11 +617,13 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
             await new Promise(r => setTimeout(r, 100));
           }
           window.scrollTo(0, 0);
+          root.removeProperty('scroll-behavior');
         });
         spinner.stop();
         log(color.success(`  ✓ Full page scrolled (lazy content triggered)`));
 
         spinner.start("Dismissing cookie consent banners...");
+        await blockFormSubmits(page);
         const dismissed = await dismissConsent(page);
         spinner.stop();
         if (dismissed) {
@@ -623,6 +632,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         } else {
           console.log(color.info(`  i No cookie banner detected`));
         }
+        await removeConsent(page);
 
         spinner.start("Dismissing region/interstitial modals...");
         // Defensive throughout: this runs on hostile third-party DOM, and a
@@ -775,16 +785,20 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         }
 
         spinner.start("Final content stabilization...");
-        await waitForSettled(page, 4000 * timeoutMultiplier, 400);
+        readiness.stabilization = await waitForSettled(page, 4000 * timeoutMultiplier, 400);
+        warnIfOffSite();
         spinner.stop();
         log(color.success(`  ✓ Page fully loaded and stable`));
 
         spinner.start("Validating page content...");
-        const contentLength = await page.evaluate(() => document.body.textContent.length);
+        const [contentLength, showsSomething] = await page.evaluate((): [number, boolean] => [
+          document.body.textContent.length,
+          document.body.innerText.trim().length > 0 || [...document.querySelectorAll('img, svg, canvas, video, input')].some((el) => el.getBoundingClientRect().width > 0),
+        ]);
         lastContentLength = contentLength;
         spinner.stop();
 
-        if (contentLength > 100) {
+        if (contentLength > 100 || (finishedLocally && showsSomething)) {
           log(color.success(`  ✓ Content validated: ${contentLength} chars`));
           break;
         }
@@ -806,6 +820,8 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     }
 
     spinner.stop();
+    const errorPage = await throwIfBlocked(page, lastNavigationStatus);
+    if (errorPage) log(color.warning('  ! This looks like an error page, so the design may not be the site\'s own'));
 
     // Determinism: drive every animation and transition to its final frame, then
     // hold it. Animated elements (cycling hero swatches, fade-ins) otherwise
@@ -838,6 +854,14 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       }
     }
 
+    const takeScreenshot = async () => {
+      if (!options.screenshotPath) return;
+      try {
+        await page.screenshot({ path: options.screenshotPath, fullPage: false });
+      } catch { degraded.push('screenshot'); }
+    };
+    if (!options.darkMode) await takeScreenshot();
+
     log(color.info("\n  Extracting design tokens...\n"));
 
     // Font readiness is read here, at the moment styles are about to be read:
@@ -864,6 +888,10 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     } catch { /* best-effort; absence of the stamp must never abort extraction */ }
 
     spinner.start("Analyzing design system (17 parallel tasks)...");
+    const domRead = options.dom ? await page.evaluate(readDom).catch((err) => {
+      extractorErrors.push({ stage: 'dom', reason: err instanceof Error ? err.message : String(err) });
+      return null;
+    }) : null;
     const [
       logoResult,
       colors,
@@ -873,9 +901,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       borders,
       shadows,
       buttons,
-      inputs,
       links,
       badges,
+      cards,
+      navigation,
+      sections,
+      controls,
       breakpoints,
       iconSystem,
       frameworks,
@@ -891,9 +922,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       guardExtractor('borders', extractBorders(page), { combinations: [] }, extractorErrors),
       guardExtractor('shadows', extractShadows(page), [], extractorErrors),
       guardExtractor('buttons', extractButtonStyles(page), [], extractorErrors),
-      guardExtractor('inputs', extractInputStyles(page), [], extractorErrors),
       guardExtractor('links', extractLinkStyles(page), [], extractorErrors),
       guardExtractor('badges', extractBadgeStyles(page), { all: [], byVariant: {} }, extractorErrors),
+      guardExtractor('cards', extractCards(page), [], extractorErrors),
+      guardExtractor('navigation', extractNavigation(page), [], extractorErrors),
+      guardExtractor('sections', extractSections(page), [], extractorErrors),
+      guardExtractor('controls', extractControls(page), { iconButtons: [], tabs: [], accordions: [] }, extractorErrors),
       guardExtractor('breakpoints', extractBreakpoints(page), [], extractorErrors),
       guardExtractor('iconSystem', detectIconSystem(page), [], extractorErrors),
       guardExtractor('frameworks', detectFrameworks(page), [], extractorErrors),
@@ -905,6 +939,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       guardExtractor('motion', extractMotion(page, motionStatic), { durations: [], easings: [], animations: [], contexts: {}, interactiveDeltas: [] }, extractorErrors),
     ]);
 
+    const inputs = await guardExtractor('inputs', extractInputStyles(page), [], extractorErrors);
     const { logo, instances: logoInstances, favicons, manifest } = logoResult;
     let siteName = siteNameRaw;
 
@@ -962,6 +997,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
           const existing = colors.palette.find(c => c.normalized === hex);
           if (existing) {
             existing.confidence = 'high';
+            if (existing.sources.includes('web component')) existing.count = 10;
             if (!existing.sources.includes('logo')) existing.sources.unshift('logo');
           } else {
             const converted = convertColor(hex);
@@ -983,6 +1019,8 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         log(color.success(`  ✓ SVG logo colors: ${logoResult.logoColors.length} injected`));
       }
     } catch (e) { degraded.push('svg-logo-colors'); console.log(color.warning('  ! SVG logo color injection: failed (continuing)')); }
+
+    try { settlePrimary(colors, onPage(buttons)); } catch { degraded.push('primary'); }
 
     // Inject chromatic gradient stop colours as low-confidence palette entries.
     // Brand gradients (CTA / hero fills) hide real brand colours that never
@@ -1031,21 +1069,21 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     } catch (e) { degraded.push('gradient-colors'); console.log(color.warning('  ! Gradient color injection: failed (continuing)')); }
 
     console.log(colors.palette.length > 0 ? color.success(`  ✓ Colors: ${colors.palette.length} found`) : color.warning(`  ! Colors: 0 found`));
-    console.log(typography.styles.length > 0 ? color.success(`  ✓ Typography: ${typography.styles.length} styles`) : color.warning(`  ! Typography: 0 styles`));
-    console.log(spacing.commonValues.length > 0 ? color.success(`  ✓ Spacing: ${spacing.commonValues.length} values`) : color.warning(`  ! Spacing: 0 values`));
-    console.log(borderRadius.values.length > 0 ? color.success(`  ✓ Border radius: ${borderRadius.values.length} values`) : color.warning(`  ! Border radius: 0 values`));
+    console.log(typography.styles.length > 0 ? color.success(`  ✓ Typography: ${count(typography.styles.length, 'style')}`) : color.warning(`  ! Typography: 0 styles`));
+    console.log(spacing.commonValues.length > 0 ? color.success(`  ✓ Spacing: ${count(spacing.commonValues.length, 'value')}`) : color.warning(`  ! Spacing: 0 values`));
+    console.log(borderRadius.values.length > 0 ? color.success(`  ✓ Border radius: ${count(borderRadius.values.length, 'value')}`) : color.warning(`  ! Border radius: 0 values`));
 
     const bordersTotal = (borders?.combinations?.length || 0);
-    console.log(bordersTotal > 0 ? color.success(`  ✓ Borders: ${bordersTotal} combinations`) : color.warning(`  ! Borders: 0 found`));
+    console.log(bordersTotal > 0 ? color.success(`  ✓ Borders: ${count(bordersTotal, 'combination')}`) : color.warning(`  ! Borders: 0 found`));
     console.log(shadows.length > 0 ? color.success(`  ✓ Shadows: ${shadows.length} found`) : color.warning(`  ! Shadows: 0 found`));
-    console.log(buttons.length > 0 ? color.success(`  ✓ Buttons: ${buttons.length} variants`) : color.warning(`  ! Buttons: 0 variants`));
+    console.log(buttons.length > 0 ? color.success(`  ✓ Buttons: ${count(buttons.length, 'variant')}`) : color.warning(`  ! Buttons: 0 variants`));
     console.log(inputs.text?.length > 0 ? color.success(`  ✓ Inputs: found`) : color.warning(`  ! Inputs: 0 styles`));
-    console.log(links.length > 0 ? color.success(`  ✓ Links: ${links.length} styles`) : color.warning(`  ! Links: 0 styles`));
+    console.log(links.length > 0 ? color.success(`  ✓ Links: ${count(links.length, 'style')}`) : color.warning(`  ! Links: 0 styles`));
     console.log(breakpoints.length > 0 ? color.success(`  ✓ Breakpoints: ${breakpoints.length} detected`) : color.warning(`  ! Breakpoints: 0 detected`));
     console.log(iconSystem.length > 0 ? color.success(`  ✓ Icon systems: ${iconSystem.length} detected`) : color.warning(`  ! Icon systems: 0 detected`));
     console.log(frameworks.length > 0 ? color.success(`  ✓ Frameworks: ${frameworks.length} detected`) : color.warning(`  ! Frameworks: 0 detected`));
     console.log(gradients.length > 0 ? color.success(`  ✓ Gradients: ${gradients.length} found`) : color.info(`  · Gradients: 0 found`));
-    console.log(motion.durations.length > 0 ? color.success(`  ✓ Motion: ${motion.durations.length} durations, ${motion.easings.length} easings`) : color.info(`  · Motion: none detected`));
+    console.log(motion.durations.length > 0 ? color.success(`  ✓ Motion: ${count(motion.durations.length, 'duration')}, ${count(motion.easings.length, 'easing')}`) : color.info(`  · Motion: none detected`));
     console.log();
 
     // Hover/focus state extraction
@@ -1063,17 +1101,20 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       );
     }
 
-    const interactiveElements = await page.$$(`
+    const controls = await findControls(page, `
       a, button, input, textarea, select,
       [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="switch"],
       [role="checkbox"], [role="radio"], [role="textbox"], [role="searchbox"], [role="combobox"],
       [aria-pressed], [aria-expanded], [aria-current],
       [tabindex]:not([tabindex="-1"])
     `);
+    const restoreScroll = await saveScroll(controls);
+    const sampled = await sampleInteractive(controls, { limit: 20, scroll: true });
+    await restoreScroll();
 
-    const sampled = interactiveElements.slice(0, 20);
-
+    const deadline = Date.now() + 15_000 * timeoutMultiplier;
     for (const element of sampled) {
+      if (Date.now() > deadline) break;
       try {
         const isVisible = await element.evaluate(el => {
           const rect = el.getBoundingClientRect();
@@ -1083,6 +1124,11 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         });
         if (!isVisible) continue;
 
+        // Scrolling there first: what the page changes on scroll is not a hover.
+        const cover = await uncover(element);
+        await pointerAway(page, element);
+        await page.waitForTimeout(50 * timeoutMultiplier);
+        await transitionsSettled(element);
         const beforeState = await element.evaluate(el => {
           function findBg(node) {
             while (node && node.tagName !== 'HTML') {
@@ -1094,10 +1140,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
           }
           const computed = getComputedStyle(el);
           return { color: computed.color, backgroundColor: computed.backgroundColor, resolvedBg: findBg(el), borderColor: computed.borderColor, tag: el.tagName.toLowerCase(), fontSize: parseFloat(computed.fontSize), fontWeight: parseInt(computed.fontWeight, 10) };
-        });
+        }).catch(() => null);
+        if (!beforeState) { await cover(); continue; }
 
         const hovered = await element.hover({ timeout: 1000 * timeoutMultiplier }).then(() => true).catch(() => false);
         await page.waitForTimeout(100 * timeoutMultiplier);
+        await transitionsSettled(element);
 
         const afterHover = await element.evaluate(el => {
           function findBg(node) {
@@ -1112,6 +1160,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
           return { color: computed.color, backgroundColor: computed.backgroundColor, resolvedBg: findBg(el), borderColor: computed.borderColor };
         }).catch(() => null);
 
+        await cover();
         if (!afterHover) continue;
 
         if (afterHover.color !== beforeState.color && afterHover.color !== 'rgba(0, 0, 0, 0)' && afterHover.color !== 'transparent') {
@@ -1139,9 +1188,11 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
 
         if (['input', 'textarea', 'select', 'button', 'a'].includes(beforeState.tag)) {
           try {
+            await page.mouse.move(0, 0);
             // ElementHandle.focus() takes no options; the focus is synchronous.
             await element.focus();
             await page.waitForTimeout(100 * timeoutMultiplier);
+            await transitionsSettled(element);
             const afterFocus = await element.evaluate(el => {
               function findBg(node) {
                 while (node && node.tagName !== 'HTML') {
@@ -1205,6 +1256,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     } catch (e) {}
 
     await page.mouse.move(0, 0).catch(() => {});
+    await restoreScroll();
 
     // Normalize hover/focus colors through the spec parser; unresolvable or
     // near-transparent values are dropped rather than leaked as raw strings.
@@ -1237,24 +1289,26 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       color.warning(`  ! Hover/focus: 0 state colors found`));
     } catch (e) { spinner.stop(); degraded.push('hover-focus'); console.log(color.warning('  ! Hover/focus: failed (continuing)')); }
 
+    try {
+      spinner.start("Measuring component states...");
+      await measureComponentStates(page, { buttons, inputs, links, badges, cards, navigation, ...controls }, { budgetMs: 10_000 * timeoutMultiplier });
+      spinner.stop();
+      const entries = [...buttons, ...links, ...Object.values(inputs).flat() as object[], ...badges.all];
+      const changing = entries.filter((e: { states?: Record<string, unknown> }) => ['hover', 'focus', 'active'].some((s) => e.states?.[s])).length;
+      log(changing > 0 ? color.success(`  ✓ States: ${changing} of ${count(entries.length, 'component')} change on hover, focus or press`) : color.info('  · States: none found'));
+    } catch (e) { spinner.stop(); degraded.push('component-states'); log(color.warning('  ! States: failed (continuing)')); }
+
     // Dark mode
     if (options.darkMode) {
       try {
       spinner.start("Extracting dark mode colors...");
-      await page.evaluate(() => {
-        document.documentElement.setAttribute("data-theme", "dark");
-        document.documentElement.setAttribute("data-mode", "dark");
-        document.body.setAttribute("data-theme", "dark");
-        document.documentElement.classList.add("dark", "dark-mode", "theme-dark");
-        document.body.classList.add("dark", "dark-mode", "theme-dark");
-      });
-      await page.emulateMedia({ colorScheme: "dark" });
-      await page.waitForTimeout(500 * timeoutMultiplier);
+      await switchToDark(page, 3000 * timeoutMultiplier, 500 * timeoutMultiplier).finally(takeScreenshot);
 
       const darkModeColors = await extractColors(page);
       const darkModeButtons = await extractButtonStyles(page);
       const darkModeLinks = await extractLinkStyles(page);
 
+      settlePrimary(darkModeColors, onPage(darkModeButtons), colors.palette);
       const mergedPalette = [...colors.palette];
       darkModeColors.palette.forEach((darkColor) => {
         const isDuplicate = mergedPalette.some((c) => c.normalized === darkColor.normalized);
@@ -1265,11 +1319,16 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       for (const [role, ev] of Object.entries(darkModeColors.semanticEvidence ?? {})) {
         if (darkModeColors.semantic[role]) (colors.semanticEvidence ??= {})[role] = ev;
       }
-      buttons.push(...darkModeButtons.map((btn) => ({ ...btn, source: "dark-mode" })));
+      followPrimary(colors);
+      cards.splice(0, cards.length, ...await extractCards(page));
+      navigation.splice(0, navigation.length, ...await extractNavigation(page));
+      buttons.push(...darkModeButtons.map((btn) => ({ ...btn, source: btn.source ?? "dark-mode" })));
       links.push(...darkModeLinks.map((link) => ({ ...link, source: "dark-mode" })));
+      sections.splice(0, sections.length, ...await guardExtractor('sections', extractSections(page), sections.slice(), extractorErrors));
+      Object.assign(controls, await guardExtractor('controls', extractControls(page), controls, extractorErrors));
 
       spinner.stop();
-      log(color.success(`  ✓ Dark mode: +${darkModeColors.palette.length} colors`));
+      log(color.success(`  ✓ Dark mode: +${count(darkModeColors.palette.length, 'color')}`));
       } catch (e) { spinner.stop(); degraded.push('dark-mode'); log(color.warning('  ! Dark mode: failed (continuing)')); }
     }
 
@@ -1289,12 +1348,93 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       colors.palette = mergedPalette;
 
       spinner.stop();
-      log(color.success(`  ✓ Mobile: +${mobileColors.palette.length} colors`));
+      log(color.success(`  ✓ Mobile: +${count(mobileColors.palette.length, 'color')}`));
       } catch (e) { spinner.stop(); degraded.push('mobile'); log(color.warning('  ! Mobile: failed (continuing)')); }
       // Restore the configured viewport: every later pass (reveal, screenshot)
       // and meta.viewport describe the desktop run, not the mobile detour.
-      try { await page.setViewportSize({ width: screenW, height: screenH }); } catch {}
+      try {
+        await page.setViewportSize({ width: screenW, height: screenH });
+        await page.waitForTimeout(500 * timeoutMultiplier);
+      } catch {}
     }
+
+    // Runs outside the parallel block: the 404 probe navigates, which would move
+    // the page under the other extractors.
+    let voiceResult: VoiceResult = { voice: null };
+    if (options.voice) {
+      spinner.start("Extracting voice...");
+      try {
+        const { collectVoice } = await import('../voice/index.js');
+        voiceResult = await collectVoice(page, url, { probeTimeout: 15000 * timeoutMultiplier });
+        spinner.stop();
+        if (voiceResult.voice) {
+          const { wordCount, sentenceCount } = voiceResult.voice.metrics.structural;
+          if (voiceResult.voice.belowWordFloor) {
+            log(color.warning(`  ! voice: ${count(wordCount, 'word')}, below the reliability floor — metrics may be noisy`));
+          } else if (options.verbose) {
+            log(chalk.dim(`  voice: ${count(voiceResult.voice.fragments.length, 'fragment')}, ${count(wordCount, 'word')}, ${count(sentenceCount, 'sentence')}`));
+          }
+        } else {
+          log(color.warning(`  ! voice: skipped (${voiceResult.voiceSkipped})`));
+        }
+      } catch (err) {
+        spinner.stop();
+        extractorErrors.push({ stage: 'voice', reason: err instanceof Error ? err.message : String(err) });
+        // 'error', not 'no-text': a failure must not read as an empty page.
+        voiceResult = { voice: null, voiceSkipped: 'error' };
+      }
+    }
+
+    let wcag: WcagPair[] = [];
+    let ungraded = 0;
+    if (options.wcag) {
+      spinner.start("Analyzing WCAG contrast pairs...");
+      try {
+        const { gradeContrast, isLargeScale, passesAA } = await import('../colors.js');
+        const { parseCssColor, serializeHex } = await import('../color-parse.js');
+
+        function calcPair(fgRaw: string, bgRaw: string, extra: Partial<WcagPair> = {}): WcagPair | null {
+          const back = parseCssColor(bgRaw);
+          const text = parseCssColor(fgRaw);
+          if (!back || !text || back.a < 0.999) return null;
+          const mix = (over: number, under: number) => over * text.a + under * (1 - text.a);
+          const bg = serializeHex(back);
+          const fg = serializeHex({ r: mix(text.r, back.r), g: mix(text.g, back.g), b: mix(text.b, back.b), a: 1 });
+          if (!fg || !bg || fg === bg) return null;
+          const large = extra.fontSize === undefined ? undefined : isLargeScale(extra.fontSize, extra.fontWeight ?? 400);
+          const graded = gradeContrast(fg, bg, large);
+          return graded && { fg, bg, ...graded, ...extra };
+        }
+
+        wcag = await extractWcagPairs(page, (texts) => { ungraded = texts; });
+
+        // Deduplicate and score interactive state pairs
+        const seenState = new Set();
+        for (const { fg, bg, state, tag, fontSize, fontWeight } of interactiveStatePairs) {
+          const key = `${state}/${fg}/${bg}`;
+          if (seenState.has(key)) continue;
+          seenState.add(key);
+          const pair = calcPair(fg, bg, { state, tag, source: 'state', fontSize, fontWeight });
+          if (pair) wcag.push(pair);
+        }
+
+        spinner.stop();
+        const staticPassing = wcag.filter(p => !p.source && passesAA(p)).length;
+        const staticTotal = wcag.filter(p => !p.source).length;
+        const statesFailing = wcag.filter(p => p.source === 'state' && !passesAA(p)).length;
+        log(color.success(`  ✓ WCAG: ${staticPassing}/${staticTotal} pairs pass AA`) +
+          (statesFailing ? color.warning(` · ${statesFailing} state pair(s) fail`) : '') +
+          (ungraded ? color.warning(` · ${count(ungraded, 'text')} on a picture or wide gradient not graded`) : ''));
+      } catch (err) {
+        spinner.stop();
+        extractorErrors.push({ stage: 'wcag', reason: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    const pageUrl = page.url();
+    const discoveredLinks = options.discoverLinks
+      ? await discoverLinks(page, pageUrl, options.discoverLinks).catch(() => [])
+      : null;
 
     // Reveal pass (standard, on by default): open click-toggle menus (megamenus,
     // dropdowns) and advance carousels so their hidden content becomes visible,
@@ -1307,6 +1447,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     if (options.reveal !== false) {
       try {
       spinner.start("Revealing hidden content (menus, carousels)...");
+      const samePage = await stayOnPage(page);
       // Defensive: runs on hostile third-party DOM. A click can navigate and
       // destroy the execution context, so the whole evaluate is Node-side
       // guarded and we never click real navigation anchors.
@@ -1376,6 +1517,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       await page.waitForTimeout(400 * timeoutMultiplier);
 
       const menuColors = await extractColors(page);
+      if (!await samePage()) throw new Error('a click left the page');
       const mergedPalette = [...colors.palette];
       menuColors.palette.forEach((menuColor) => {
         const isDuplicate = mergedPalette.some((c) => c.normalized === menuColor.normalized);
@@ -1388,10 +1530,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
 
       spinner.stop();
       log(opened > 0 || carouselAdvances > 0
-        ? color.success(`  ✓ Reveal: ${opened} menus opened, ${carouselAdvances} carousel advances, +${added} colors`)
+        ? color.success(`  ✓ Reveal: ${count(opened, 'menu')} opened, ${count(carouselAdvances, 'carousel advance')}, +${count(added, 'color')}`)
         : color.info(`  i Reveal: no click-toggle menus or carousels found`));
       } catch (e) { spinner.stop(); degraded.push('reveal'); log(color.warning('  ! Reveal: failed (continuing)')); }
     }
+
+    if (options.wcag) bindContrastToPalette(colors.palette, wcag);
 
     spinner.stop();
     console.log();
@@ -1399,85 +1543,6 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
 
     if (timeouts.length > 0) {
       console.log(color.warning(`! ${timeouts.length} timeout(s) even at slow-tier waits: ${timeouts.join(', ')} — extraction may be incomplete`));
-    }
-
-    // Runs outside the parallel block: the 404 probe navigates, which would move
-    // the page under the other extractors.
-    let voiceResult: VoiceResult = { voice: null };
-    if (options.voice) {
-      spinner.start("Extracting voice...");
-      try {
-        const { collectVoice } = await import('../voice/index.js');
-        voiceResult = await collectVoice(page, url, { probeTimeout: 15000 * timeoutMultiplier });
-        spinner.stop();
-        if (voiceResult.voice) {
-          const { wordCount, sentenceCount } = voiceResult.voice.metrics.structural;
-          if (voiceResult.voice.belowWordFloor) {
-            log(color.warning(`  ! voice: ${wordCount} words, below the reliability floor — metrics may be noisy`));
-          } else if (options.verbose) {
-            log(chalk.dim(`  voice: ${voiceResult.voice.fragments.length} fragments, ${wordCount} words, ${sentenceCount} sentences`));
-          }
-        } else {
-          log(color.warning(`  ! voice: skipped (${voiceResult.voiceSkipped})`));
-        }
-      } catch (err) {
-        spinner.stop();
-        extractorErrors.push({ stage: 'voice', reason: err instanceof Error ? err.message : String(err) });
-        // 'error', not 'no-text': a failure must not read as an empty page.
-        voiceResult = { voice: null, voiceSkipped: 'error' };
-      }
-    }
-
-    let wcag: WcagPair[] = [];
-    if (options.wcag) {
-      spinner.start("Analyzing WCAG contrast pairs...");
-      try {
-        const { relativeLuminance, wcagVerdict, isLargeScale, passesAA } = await import('../colors.js');
-
-        function calcPair(fgRaw: string, bgRaw: string, extra: Partial<WcagPair> = {}): WcagPair | null {
-          const toHex = (c: string) => {
-            const m = c && c.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-            if (!m) return null;
-            return `#${parseInt(m[1]).toString(16).padStart(2,'0')}${parseInt(m[2]).toString(16).padStart(2,'0')}${parseInt(m[3]).toString(16).padStart(2,'0')}`;
-          };
-          const fg = toHex(fgRaw) || fgRaw;
-          const bg = toHex(bgRaw) || bgRaw;
-          if (!fg || !bg || fg === bg) return null;
-          const l1 = relativeLuminance(fg);
-          const l2 = relativeLuminance(bg);
-          if (l1 === null || l2 === null) return null;
-          const lighter = Math.max(l1, l2);
-          const darker = Math.min(l1, l2);
-          const ratio = Math.round((lighter + 0.05) / (darker + 0.05) * 100) / 100;
-          const large = extra.fontSize === undefined
-            ? undefined
-            : isLargeScale(extra.fontSize, extra.fontWeight ?? 400);
-          return { fg, bg, ratio, aa: ratio >= 4.5, aaLarge: ratio >= 3, aaa: ratio >= 7, ...wcagVerdict(ratio, large), ...extra };
-        }
-
-        wcag = await extractWcagPairs(page);
-
-        // Deduplicate and score interactive state pairs
-        const seenState = new Set();
-        for (const { fg, bg, state, tag, fontSize, fontWeight } of interactiveStatePairs) {
-          const key = `${state}/${fg}/${bg}`;
-          if (seenState.has(key)) continue;
-          seenState.add(key);
-          const pair = calcPair(fg, bg, { state, tag, source: 'state', fontSize, fontWeight });
-          if (pair) wcag.push(pair);
-        }
-
-        spinner.stop();
-        const staticPassing = wcag.filter(p => !p.source && passesAA(p)).length;
-        const staticTotal = wcag.filter(p => !p.source).length;
-        const statesFailing = wcag.filter(p => p.source === 'state' && !passesAA(p)).length;
-        log(color.success(`  ✓ WCAG: ${staticPassing}/${staticTotal} pairs pass AA`) +
-          (statesFailing ? color.warning(` · ${statesFailing} state pair(s) fail`) : ''));
-      } catch {
-        spinner.stop();
-      }
-
-      bindContrastToPalette(colors.palette, wcag);
     }
 
     // Self-hosted font files, deduped and sorted. fontRequests is a Set filled
@@ -1488,11 +1553,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     )].sort();
 
     const result: any = {
-      url: page.url(),
+      url: pageUrl,
       extractedAt: new Date().toISOString(),
       meta: {
         snapshotId: randomUUID(),
         httpStatus: lastNavigationStatus,
+        ...(errorPage && { errorPage }),
         dembrandtVersion: options._version || null,
         schemaVersion: SCHEMA_VERSION,
         viewport: { width: screenW, height: screenH },
@@ -1503,6 +1569,7 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
         requestedUrl: url,
         contentLength: lastContentLength,
         ...(timeouts.length ? { timeouts } : {}),
+        readiness,
         ...(sessionWarnings.length ? { sessionWarnings } : {}),
         flags: {
           ...(options.stealth && { stealth: true }),
@@ -1541,11 +1608,12 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       shadows,
       gradients,
       motion,
-      components: { buttons, inputs, links, badges },
+      components: { buttons, inputs, links, badges, cards, navigation, sections, ...controls },
       breakpoints,
       iconSystem,
       frameworks,
       ...(options.wcag ? { wcag } : {}),
+      ...(ungraded ? { wcagUngraded: ungraded } : {}),
       ...(options.voice ? { voice: voiceResult.voice, ...(voiceResult.voiceSkipped ? { voiceSkipped: voiceResult.voiceSkipped } : {}) } : {}),
     };
 
@@ -1568,16 +1636,15 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
       result.isCanvasOnly = true;
     }
 
-    if (options.screenshotPath) {
-      try {
-        await page.screenshot({ path: options.screenshotPath, fullPage: false });
-      } catch (e) { degraded.push('screenshot'); }
-    }
-
     // Internal, opt-in: raw :root tokens + interactive-state styles → sidecar.
     if (options.teach) {
       try { (result as any)._teach = await extractTeach(page); }
       catch { (result as any)._teach = null; }
+    }
+    if (domRead) {
+      const { snapshotId, dembrandtVersion, viewport } = result.meta;
+      try { attachDom(result, toDomYaml(domRead, { snapshotId, dembrandtVersion, viewport })); }
+      catch (err) { extractorErrors.push({ stage: 'dom', reason: err instanceof Error ? err.message : String(err) }); }
     }
 
     if (options.includeRawColors) {
@@ -1586,19 +1653,13 @@ export async function extractBranding(url: string, spinner: Spinner, browser: Br
     // Internal scratch set; `rawColors` above is its published form.
     delete (result.colors as { _raw?: unknown })._raw;
 
-    if (options.discoverLinks) {
-      try {
-        result._discoveredLinks = await discoverLinks(page, page.url(), options.discoverLinks);
-      } catch {
-        result._discoveredLinks = [];
-      }
-    }
-
+    if (discoveredLinks) result._discoveredLinks = discoveredLinks;
     if (degraded.length) result.meta.degraded = degraded;
     if (extractorErrors.length) result.meta.errors = extractorErrors;
 
     return result;
   } catch (error) {
+    setFailedNavigation(error, failedUrl());
     spinner.fail("Extraction failed");
     console.error(`  ↳ Error during extraction: ${error.message}`);
     console.error(`  ↳ URL: ${url}`);

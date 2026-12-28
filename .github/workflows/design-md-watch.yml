@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: npm
@@ -75,14 +75,14 @@ jobs:
         id: latest
         continue-on-error: true
         run: |
-          npm i --no-save @google/design.md@latest
+          npm i --no-save --ignore-scripts @google/design.md@latest
           npm run build
           node --test dist/test/design-md-lint.test.js
 
       - name: Update the emitter
         id: agent
         if: (steps.check.outputs.code == '1' || steps.latest.outcome == 'failure') && env.HAS_AGENT == 'true'
-        uses: anthropics/claude-code-action@8ce9314fa9a404564fa7e954cd84f25bcba2b829 # v1.0.236
+        uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1.0.264
         continue-on-error: true
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -125,7 +125,7 @@ jobs:
                pinned exactly. It exists only so `test/design-md-lint.test.ts`
                can run the real linter over emitted output; that test is what
                actually proves conformance, so it must pass before you open the
-               PR. Do not adopt a version published less than 30 days ago:
+               PR. Do not adopt a version published less than 14 days ago:
                check `npm view @google/design.md time --json` and say so in the
                PR if the newest release is too recent to pin.
             5. Run `npm run build`, `npm test` and `npm run lint`. All must
@@ -142,7 +142,7 @@ jobs:
             Repo conventions: no em dashes, no Co-Authored-By trailer, terse
             commit messages.
           claude_args: |
-            --allowed-tools Read,Edit,Write,WebFetch,WebSearch,Bash(npm run build),Bash(npm test),Bash(npm run lint),Bash(npm i *),Bash(npm view *),Bash(git *),Bash(gh pr create*)
+            --allowed-tools Read,Edit,Write,WebFetch,WebSearch,Bash(npm run build),Bash(npm test),Bash(npm run lint),Bash(npm i *),Bash(npm view *),Bash(git status*),Bash(git diff*),Bash(git log*),Bash(git switch -c dem-*),Bash(git checkout -b dem-*),Bash(git add *),Bash(git commit *),Bash(git push -u origin dem-*),Bash(git push origin dem-*),Bash(gh pr create*)
 
       # No agent credential, or the agent run failed: fall back to the issue so
       # the signal is never silently dropped.

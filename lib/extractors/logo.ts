@@ -1,13 +1,33 @@
+import { fetchFromPage } from '../public-fetch.js';
 import { DOM_COLOR_SNAPSHOT_SCRIPT, extractPlatformColors, resolvePlatformColors } from './platform-colors.js';
 import { LOGO_HEURISTICS_SOURCE } from './logo-heuristics.js';
 
+const squashName = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const GENERIC_LABEL = /^(www|com?|org|net|gov|ac|edu|service|shop|store|docs?|app|blog|help|support|developers?|my|get)$/;
+const SHARED_HOST = /(?<=[^.]\.)(github\.io|gitlab\.io|netlify\.app|vercel\.app|pages\.dev)$/;
+
+/** The part of a page title that names the site: "Button | Acme" is Acme on acme.com. The first part, unless the address says otherwise. */
+export function siteNameFromTitle(title: string, pageUrl: string, homeLink = ''): string | null {
+  const parts = title.split(/\s*[|·•—]\s*|\s+[-–]\s+|:\s*/).map((part) => part.replace(/^[<>/\s]+/, '').trim()).filter((part) => part.length > 1);
+  const alone = parts.length === 1;
+  if (!parts.length || alone && (!/^\/([a-z]{2}([-_][a-z]{2})?\/?)?$/i.test(new URL(pageUrl).pathname) || parts[0].split(' ').length > 4)) return null;
+  const names = parts.filter((part) => part.length < 40 && squashName(part) && !/^(home|homepage|home page|welcome( to .*)?)$/i.test(part));
+  const labels = new URL(pageUrl).hostname.replace(SHARED_HOST, 'app').split('.').slice(0, -1).filter((label) => !GENERIC_LABEL.test(label)).map(squashName).slice(-1);
+  const nameOf = (part: string) => labels.some((label) => label.length < 4
+    ? part.toLowerCase().split(/[^\p{L}\p{N}]+/u).includes(label)
+    : squashName(part).includes(label) || (squashName(part).length > 3 && label.includes(squashName(part))));
+  return names.find((part) => squashName(part) === squashName(homeLink))
+    ?? names.find((part) => labels.includes(squashName(part)))
+    ?? names.find(nameOf) ?? (alone ? null : names[0]) ?? null;
+}
+
 export async function extractSiteName(page) {
-  return await page.evaluate(() => {
+  const found = await page.evaluate(() => {
     const ogSiteName = document.querySelector('meta[property="og:site_name"]') as any;
-    if (ogSiteName?.content?.trim()) return ogSiteName.content.trim();
+    if (ogSiteName?.content?.trim()) return { name: ogSiteName.content.trim() };
 
     const appName = document.querySelector('meta[name="application-name"]') as any;
-    if (appName?.content?.trim()) return appName.content.trim();
+    if (appName?.content?.trim()) return { name: appName.content.trim() };
 
     const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
     for (const s of ldScripts) {
@@ -15,23 +35,21 @@ export async function extractSiteName(page) {
         const data = JSON.parse(s.textContent);
         const items = Array.isArray(data) ? data : data?.['@graph'] || [data];
         for (const obj of items) {
-          if (obj?.name && typeof obj.name === 'string') return obj.name;
-          if (obj?.organization?.name) return obj.organization.name;
+          if (obj?.name && typeof obj.name === 'string') return { name: obj.name };
+          if (obj?.organization?.name) return { name: obj.organization.name };
         }
       } catch {}
     }
 
-    const title = document.title?.trim();
-    if (title) {
-      const sep = title.match(/(.+?)\s*[|\-–—:]\s*/);
-      if (sep && sep[1].length > 1 && sep[1].length < 40) return sep[1].trim();
-    }
-
     const logoImg = document.querySelector('img[class*="logo"], img[id*="logo"], a[class*="logo"] img') as any;
-    if (logoImg?.alt?.trim() && logoImg.alt.length < 40) return logoImg.alt.trim();
-
-    return null;
+    const homeLink = document.querySelector('header a[href="/"], [role="banner"] a[href="/"], nav a[href="/"]') as any;
+    return {
+      title: document.title?.trim() ?? '',
+      homeLink: homeLink?.innerText?.trim() ?? '',
+      logoAlt: logoImg?.alt?.trim() && logoImg.alt.length < 40 ? logoImg.alt.trim() : null,
+    };
   });
+  return found.name ?? siteNameFromTitle(found.title, page.url(), found.homeLink) ?? (found.logoAlt?.replace(/\s+logo$/i, '') ?? null);
 }
 
 const LOGO_MAX_BYTES = 100_000;
@@ -50,27 +68,27 @@ const ASSET_ACCEPT = 'image/png,image/jpeg,image/svg+xml,image/*;q=0.8';
  * node for anything the page could not read: a cross-origin asset without CORS
  * headers is unreadable in the page but fine from node.
  */
-async function inlineAssets(page, urls: string[], maxBytes: number): Promise<Record<string, string>> {
+async function inlineAssets(page, pageUrl: string, urls: string[], maxBytes: number): Promise<Record<string, string>> {
   if (!urls.length) return {};
   const deadline = Date.now() + ASSET_PHASE_BUDGET_MS;
   const out = await inlineInPage(page, urls, maxBytes);
   for (const u of urls) {
     if (out[u] || Date.now() > deadline) continue;
-    const fromNode = await inlineInNode(u, maxBytes);
+    const fromNode = await inlineInNode(u, pageUrl, maxBytes);
     if (fromNode) out[u] = fromNode;
   }
   return out;
 }
 
-async function inlineInNode(url: string, maxBytes: number): Promise<string | null> {
+async function inlineInNode(url: string, pageUrl: string, maxBytes: number): Promise<string | null> {
   try {
-    const resp = await fetch(url, { headers: { accept: ASSET_ACCEPT }, signal: AbortSignal.timeout(ASSET_FETCH_TIMEOUT_MS) });
+    const resp = await fetchFromPage(url, pageUrl, { headers: { accept: ASSET_ACCEPT }, signal: AbortSignal.timeout(ASSET_FETCH_TIMEOUT_MS) });
     if (!resp.ok) return null;
     const type = (resp.headers.get('content-type') || '').split(';')[0].trim();
-    if (type && !type.startsWith('image/')) return null;
+    if (!type.startsWith('image/')) return null;
     const buf = Buffer.from(await resp.arrayBuffer());
     if (!buf.length || buf.length > maxBytes) return null;
-    return `data:${type || 'image/png'};base64,${buf.toString('base64')}`;
+    return `data:${type};base64,${buf.toString('base64')}`;
   } catch {
     return null;
   }
@@ -167,7 +185,7 @@ export async function extractLogo(page, url) {
     // code. guardExtractor wraps this whole evaluate, so even a rehydration failure only
     // yields an empty logo result for this one site — never a crash.
     const H = new Function(heuristicsSource +
-      '\nreturn { isHomeHref, classifyContextByPosition, thirdPartyBrandFromAlt, positionFraction, fitPaintedBox, isLogoSized, isOwnBrandMark };')() as {
+      '\nreturn { isHomeHref, classifyContextByPosition, thirdPartyBrandFromAlt, positionFraction, fitPaintedBox, isLogoSized, isOwnBrandMark, linksToAnotherSite };')() as {
         isHomeHref: (href: any, origin: any) => boolean;
         classifyContextByPosition: (top: any, docHeight: any, foldY?: number) => 'header'|'footer'|'hero'|'body';
         thirdPartyBrandFromAlt: (alt: any, site: any) => string | null;
@@ -175,6 +193,7 @@ export async function extractLogo(page, url) {
         fitPaintedBox: (content: any, intrinsic: any, fit: any, px?: number, py?: number) => { x: number; y: number; width: number; height: number };
         isLogoSized: (w: any, h: any, minLongEdge?: number) => boolean;
         isOwnBrandMark: (alt: any, fileUrl: any, site: any) => boolean;
+        linksToAnotherSite: (href: any, pageUrl: any) => boolean;
       };
 
     // A customer / partner logo wall is a STRUCTURAL pattern, not a naming one: three or
@@ -504,6 +523,38 @@ export async function extractLogo(page, url) {
               }
             });
           });
+          // A sprite logo (<use href="#logo">) renders empty on its own, so copy each target in.
+          // Skip ids the logo defines itself: they already render, and pages reuse them.
+          const ns = 'http://www.w3.org/2000/svg';
+          const ownIds = new Set(Array.from(clone.querySelectorAll('[id]'), (node: Element) => node.id));
+          clone.querySelectorAll('use').forEach((use: SVGUseElement) => {
+            const href = use.getAttribute('href') || use.getAttribute('xlink:href') || '';
+            const target = href.startsWith('#') && !ownIds.has(href.slice(1))
+              ? document.getElementById(href.slice(1))
+              : null;
+            if (!target) return;
+            const wrapper = document.createElementNS(ns, 'g');
+            for (const { name, value } of Array.from(use.attributes)) {
+              if (!['href', 'xlink:href', 'x', 'y', 'width', 'height'].includes(name)) wrapper.setAttribute(name, value);
+            }
+            const x = use.getAttribute('x');
+            const y = use.getAttribute('y');
+            if (x || y) wrapper.setAttribute('transform', `${wrapper.getAttribute('transform') || ''} translate(${x || 0} ${y || 0})`.trim());
+            // A <symbol> renders as a nested <svg>.
+            const isSymbol = target.tagName.toLowerCase() === 'symbol';
+            const shape = (isSymbol ? document.createElementNS(ns, 'svg') : target.cloneNode(true)) as Element;
+            if (isSymbol) {
+              for (const { name, value } of Array.from(target.attributes)) shape.setAttribute(name, value);
+              for (const name of ['width', 'height']) {
+                const value = use.getAttribute(name);
+                if (value) shape.setAttribute(name, value);
+              }
+              shape.append(...Array.from(target.childNodes, (node) => node.cloneNode(true)));
+            }
+            shape.removeAttribute('id');
+            wrapper.append(shape);
+            use.replaceWith(wrapper);
+          });
           const serialized = clone.outerHTML;
           // Skip pathological inline SVGs (sprite sheets, embedded rasters).
           if (serialized && serialized.length <= 50000) {
@@ -623,6 +674,7 @@ export async function extractLogo(page, url) {
 
           candidates.push({
             el: null,
+            link: el,
             score: scoreLogo(el, context) + 10,
             context,
             cssBackground: {
@@ -636,6 +688,10 @@ export async function extractLogo(page, url) {
               background: toHex(s.backgroundColor),
               safeZone: { top: parseFloat(s.paddingTop), right: parseFloat(s.paddingRight), bottom: parseFloat(s.paddingBottom), left: parseFloat(s.paddingLeft) },
               position: { top: rect.top, left: rect.left },
+              clip: el.childElementCount === 0 && s.backgroundPosition !== '0% 0%'
+                && el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+                ? { x: rect.left + window.scrollX, y: rect.top + window.scrollY, width: rect.width, height: rect.height }
+                : null,
             }
           });
         } catch {}
@@ -821,6 +877,17 @@ export async function extractLogo(page, url) {
       ? sidebarZone(sidebarEl)
       : [];
 
+    const opensAnotherSite = (el: any) => {
+      const link = el?.closest('a[href]');
+      if (!link || !H.linksToAnotherSite(link.getAttribute('href'), location.href)) return false;
+      const service = new URL(link.getAttribute('href'), location.href).hostname.match(/(?:^|\.)(github|gitlab|twitter|x|linkedin|facebook|instagram|youtube|discord|slack|npmjs|bsky|figma)\.\w+$/)?.[1];
+      const named = [el, link].map((node) => `${node.getAttribute('class') ?? ''} ${node.id ?? ''}`.toLowerCase()).some((label) => label.includes('logo') && !/sponsor|partner|client|customer/.test(label));
+      if (named && !service && link.closest('header, [role="banner"], #header, .header, .site-header, .main-header, .navbar')) return false;
+      const names = [el.getAttribute('alt'), el.getAttribute('aria-label'), el.querySelector('title')?.textContent, link.getAttribute('aria-label'), link.getAttribute('title')]
+        .filter((name) => !service || !new RegExp(`\\b${service}\\b`, 'i').test(name ?? ''));
+      return !names.some((name) => H.isOwnBrandMark(name, el.getAttribute('src'), siteDomain));
+    };
+
     const allCandidates = [
       ...globalLogoCandidates,
       ...headerCandidates,
@@ -828,7 +895,7 @@ export async function extractLogo(page, url) {
       ...sidebarCandidates,
       ...findLogosInZone(footerEl, 'footer'),
       ...findLogosInZone(heroEl, 'hero'),
-    ];
+    ].filter((c) => !opensAnotherSite(c.el ?? c.link));
 
     allCandidates.sort((a, b) => b.score - a.score);
 
@@ -918,14 +985,16 @@ export async function extractLogo(page, url) {
   // A logo that is only a remote URL makes every export a hotlink: it breaks
   // offline, rots when the URL changes, and re-requests the audited site's
   // server each time a saved report is opened.
-  const needsBytes: string[] = ([result.logo, ...result.instances] as { url?: string; dataUri?: string; source?: string }[])
-    .filter(i => i && !i.dataUri && i.url && /^https?:/i.test(i.url) && i.source !== 'svg')
-    .map(i => i.url as string);
-  if (needsBytes.length) {
-    const inlined = await inlineAssets(page, [...new Set(needsBytes)], LOGO_MAX_BYTES);
-    for (const inst of [result.logo, ...result.instances]) {
-      if (inst && !inst.dataUri && inlined[inst.url]) inst.dataUri = inlined[inst.url];
-    }
+  const logo = result.logo as { url?: string; dataUri?: string; source?: string; clip?: { x: number; y: number; width: number; height: number } } | null;
+  const clip = logo?.clip;
+  for (const mark of [result.logo, ...result.instances]) if (mark) delete mark.clip;
+  if (logo && clip && logo.source === 'css-background') {
+    const png = await page.screenshot({ clip, fullPage: true, omitBackground: true, type: 'png' }).catch(() => null);
+    if (png && png.length <= LOGO_MAX_BYTES) result.logo = { ...logo, dataUri: `data:image/png;base64,${png.toString('base64')}` };
+  }
+  if (logo && !result.logo.dataUri && logo.url && /^https?:/i.test(logo.url) && logo.source !== 'svg') {
+    const inlined = await inlineAssets(page, page.url(), [logo.url], LOGO_MAX_BYTES);
+    if (inlined[logo.url]) result.logo = { ...logo, dataUri: inlined[logo.url] };
   }
 
   const faviconUrls: string[] = (result.favicons as { url?: string; dataUri?: string }[])
@@ -933,7 +1002,7 @@ export async function extractLogo(page, url) {
     .slice(0, FAVICON_INLINE_LIMIT)
     .map(f => f.url as string);
   if (faviconUrls.length) {
-    const inlined = await inlineAssets(page, [...new Set(faviconUrls)], FAVICON_MAX_BYTES);
+    const inlined = await inlineAssets(page, page.url(), [...new Set(faviconUrls)], FAVICON_MAX_BYTES);
     for (const f of result.favicons) {
       if (f && !f.dataUri && inlined[f.url]) f.dataUri = inlined[f.url];
     }

@@ -1,6 +1,7 @@
 import type { CoverageSummary, TokenScope } from './coverage.js';
 import type { ConformanceReport } from './token-conformance.js';
 import type { ContextDescription } from './extractors/context-config.js';
+import type { ReadinessPhase } from './readiness.js';
 /**
  * Shared types for dembrandt extraction output and CLI options.
  * These were JSDoc @typedefs; promoted to real exported interfaces so the rest
@@ -83,9 +84,9 @@ export interface DetectedColor {
 
 /**
  * One colour on one kind of paint, counted over the page. The measurement
- * layer: palette and semantic are interpretations of it. `slot` and `state`
- * are reserved for landmark and interaction classification and stay null
- * until that lands.
+ * layer: palette and semantic are interpretations of it. `slot` is the
+ * nearest enclosing landmark; `state` stays null until interaction
+ * classification lands.
  */
 export interface ColorOccurrence {
   hex: string;
@@ -250,6 +251,8 @@ export interface Gradient {
 /** Computed CSS for one interaction state (rest/hover/active/focus). */
 export interface CssState {
   backgroundColor?: string;
+  /** A visible gradient fill. backgroundColor is usually transparent when this is set. */
+  backgroundImage?: string;
   color?: string;
   borderRadius?: string;
   padding?: string;
@@ -259,30 +262,51 @@ export interface CssState {
   [key: string]: string | undefined;
 }
 
+import type { ControlBox } from './extractors/control-box.js';
+export type { ControlBox };
+
+/** What the component changes in a state. Null: nothing, or for `active` the same as `hover`. Absent: not measured. */
+export interface MeasuredStates {
+  hover?: CssState | null;
+  focus?: CssState | null;
+  active?: CssState | null;
+}
+
 export interface ButtonStyle {
-  states: { default: CssState; hover?: CssState; active?: CssState; focus?: CssState; [key: string]: CssState | undefined };
+  states: { default: CssState } & MeasuredStates;
+  /** True when the look was found on disabled controls only. */
+  disabled?: boolean;
+  /** True when the look is on the first screen, where the header and the hero are. */
+  aboveFold?: boolean;
   text?: string;
   fontWeight?: string;
   fontSize?: string;
+  /** Rendered geometry (1.20+): the fields the control-height rule reads. */
+  box?: ControlBox;
   classes?: string;
 }
 
 export interface LinkStyle {
-  states: { default: CssState; hover?: CssState };
+  states: { default: CssState } & MeasuredStates;
   fontWeight?: string;
 }
 
 export interface InputStyle {
   /** The input's type attribute, or its tag when it has none. */
   specificType?: string;
+  types?: string[];
   type?: string;
   border?: string;
   borderRadius?: string;
   padding?: string;
-  states?: { default?: CssState; focus?: CssState };
+  /** Null for a multi-line control (1.20+). */
+  box?: ControlBox | null;
+  states?: { default?: CssState } & MeasuredStates;
+  disabled?: boolean;
 }
 
 export interface BadgeStyle {
+  states?: MeasuredStates;
   backgroundColor?: string;
   color?: string;
   borderRadius?: string;
@@ -292,15 +316,124 @@ export interface BadgeStyle {
   styleType?: string;
 }
 
+export interface TextLook {
+  fontFamily: string;
+  fontSize: string;
+  fontWeight: string;
+  color: string;
+}
+
+export interface CardStyle {
+  /** Cards on the page with this look. */
+  count: number;
+  /** The title of the first one. */
+  text: string;
+  states: { default: CssState & { borderRadius?: string; padding?: string } } & MeasuredStates;
+  box: { width: number; height: number };
+  /** Cards side by side in the first row, at the measured viewport. */
+  columns: number;
+  gap: string | null;
+  title: TextLook | null;
+  body: TextLook | null;
+  hasImage: boolean;
+  isLink: boolean;
+}
+
+export interface NavigationStyle {
+  region: 'header' | 'sidebar' | 'footer';
+  box: { width: number; height: number };
+  backgroundColor: string | null;
+  /** What is painted over the color: the gradient, or "image". */
+  backgroundImage?: string;
+  border: string | null;
+  boxShadow: string | null;
+  position: string;
+  blur: boolean;
+  /** The bars a header is made of, from the top of the page down, when there is more than one. 1.42+ */
+  rows?: { backgroundColor: string; height: number }[];
+  links: number;
+  gap: string | null;
+  /** The most common link in it. */
+  states: { default: Partial<TextLook> & { padding?: string } } & MeasuredStates;
+  /** The link of the open page, when the site marks it. */
+  current: (TextLook & { backgroundColor: string | null; border: string | null }) | null;
+}
+
+/** A full-width band of the page, in the order they come. */
+export interface SectionStyle {
+  /** Its heading. */
+  text: string;
+  /** True for the one that holds the main heading. */
+  hero: boolean;
+  box: { width: number; height: number };
+  backgroundColor: string | null;
+  /** The gradient, or "image". */
+  backgroundImage?: string;
+  /** Empty space between the edge of the section and its content, null when nothing was found in it. */
+  space: { top: number; bottom: number } | null;
+  /** From the leftmost to the rightmost content, at the measured viewport. */
+  content: { width: number } | null;
+  heading: TextLook | null;
+}
+
+export interface IconButtonStyle {
+  count: number;
+  /** The accessible name of the first one. */
+  text: string;
+  states: { default: CssState } & MeasuredStates;
+  box: { width: number; height: number };
+  icon: { width: number; height: number };
+}
+
+export interface TabsStyle {
+  /** Tab lists on the page with this look. */
+  count: number;
+  /** Tabs in the first one. */
+  tabs: number;
+  text: string;
+  box: { width: number; height: number };
+  gap: string | null;
+  /** The bar the tabs sit on. */
+  backgroundColor: string | null;
+  border: string | null;
+  /** A tab that is not selected. */
+  states: { default: CssState } & MeasuredStates;
+  selected: CssState | null;
+}
+
+export interface AccordionStyle {
+  /** Rows with this look. */
+  count: number;
+  text: string;
+  box: { width: number; height: number };
+  /** The line between the rows. */
+  border: string | null;
+  states: { default: CssState } & MeasuredStates;
+}
+
 export interface Components {
   buttons: ButtonStyle[];
   inputs: { text?: InputStyle[] } | InputStyle[];
   links: LinkStyle[];
   badges: { all?: BadgeStyle[]; byVariant?: Record<string, BadgeStyle[]> } | BadgeStyle[];
+  /** 1.40+ */
+  cards?: CardStyle[];
+  /** 1.40+ */
+  navigation?: NavigationStyle[];
+  /** 1.47+ */
+  sections?: SectionStyle[];
+  /** 1.47+ */
+  iconButtons?: IconButtonStyle[];
+  /** 1.47+ */
+  tabs?: TabsStyle[];
+  /** 1.47+ */
+  accordions?: AccordionStyle[];
 }
 
 export interface Breakpoint {
   px: number | string;
+  /** Media rules that switch at this width. */
+  count?: number;
 }
 
 export interface IconSystem {
@@ -454,6 +587,8 @@ export interface ExtractionMeta {
    * consumers' only signal to distinguish a genuine brand from an error page.
    */
   httpStatus?: number | null;
+  /** Present when the status, the title or the main heading says this is an error page, also when it answered 200. */
+  errorPage?: true;
   /** Provenance: the CLI release that produced this. Doubles as source.cliVersion. */
   dembrandtVersion?: string | null;
   /**
@@ -504,6 +639,8 @@ export interface ExtractionMeta {
   contentLength?: number;
   /** Names of waits that timed out during extraction, present only when at least one did. */
   timeouts?: string[];
+  /** How each readiness wait ended: network idle, fonts loaded, DOM quiet, the cap reached or an error. A merged crawl keeps the first page's. */
+  readiness?: { hydration?: ReadinessPhase; stabilization?: ReadinessPhase };
   /**
    * Present when `--crawl`, `--sitemap` or explicit paths were used to merge
    * more than one page into this result.
@@ -558,6 +695,8 @@ export interface BrandingResult {
   iconSystem: IconSystem[];
   frameworks: Framework[];
   wcag?: WcagPair[];
+  /** Texts on a picture or a wide gradient, which have no single background to grade against. 1.40+ */
+  wcagUngraded?: number;
   /** Null rather than partial when the page yields too little text to measure. */
   voice?: Voice | null;
   voiceSkipped?: VoiceSkipReason;
@@ -757,6 +896,8 @@ export interface ExtractOptions {
   login?: boolean;
   saveStorageState?: string;
   httpCredentials?: { username: string; password: string };
+  /** The URL the user asked for; credentials never leave its site. Set for pages reached from it. */
+  authUrl?: string;
   storageState?: {
     cookies: Array<{
       name: string;
@@ -786,6 +927,8 @@ export interface ExtractOptions {
   header?: string | string[];
   /** Internal: collect raw :root tokens + interactive-state styles to a sidecar. */
   teach?: boolean;
+  /** Internal: write the rendered DOM as a nested YAML snapshot to a sidecar. */
+  dom?: boolean;
   /** Injected CLI version, surfaced as meta.dembrandtVersion. */
   _version?: string;
   /** Engine used to launch the page, e.g. "chromium" (default) or "firefox". */

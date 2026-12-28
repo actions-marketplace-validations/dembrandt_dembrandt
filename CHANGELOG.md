@@ -1,5 +1,198 @@
 # Changelog
 
+## [0.49.0] - 2026-12-17
+
+Catch off-brand AI pages before your customers do.
+
+### Added
+- The MCP extraction tools take the `job_id` of a completed run, so an agent reads colours, type, spacing and structure from one page load. Calls with `url` work as before (#352)
+- MCP tool `check_tokens` checks a page against your own design tokens: the rendered colours, radii and font sizes that match no token, with the nearest token for each (#354)
+- The MCP server works behind a proxy with a user name and password, from `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. The CLI does the same on Linux (#361)
+
+### Security
+- Every connection the MCP server's browser opens is checked, not only the page address: redirects, frames, images, sockets and WebRTC cannot reach a private address. Not covered: a browser given with `BROWSER_CDP_ENDPOINT`, and a SOCKS proxy on Linux. An HTTP proxy looks each name up again itself (#353, #361)
+- The repository pins cross-spawn 7.1.2, which fixes command injection on Windows. An install resolves this itself (#341)
+
+### Fixed
+- A small local page is read in seconds. A page with one button went from 144 to 13 seconds (#355)
+- `--dark-mode --shadcn` writes the theme under `.dark`. It was written under `:root`, where it replaced the light theme (#357)
+- `--shadcn` and `export_shadcn` write a theme that survives a theme editor: a translucent colour is written as it shows on the page, `--radius` is never a pill or a circle, and background and text are left out together when their contrast is under 3:1 (#362)
+- `--dom` keeps the address of every link in a menu, and lists up to 12 links instead of 4 (#356)
+- `--design-md` output is checked against DESIGN.md spec 0.5. The output does not change. Thanks to @hzjanuary (#359)
+- `--tokens` reads colours given as components in their own colour space, and names the colour tokens it cannot read (#354)
+
+### Upgrading
+- **MCP on a Mac or Windows network that needs a proxy:** set `HTTPS_PROXY` in the server's config. The system proxy setting is no longer used.
+- `get_color_palette` returns the roles and the ranked palette. Pass `full: true` for the CSS variables and the rest.
+- In a `.dark` theme, the border, input, ring, muted and radius values still come from the light theme. Check them by hand.
+- A shadcn theme written again can have other `--radius`, border and muted values, and can lack background and text. The file header names what was left out.
+- A public page whose first large block appears after ten seconds takes about 14 seconds longer.
+- Schema 1.30.1, no field changes. dembrandt.com and stripe.com: no value changed against 0.48.0.
+
+## [0.48.0] - 2026-12-15
+
+Safer under an agent, and the primary colour holds.
+
+### Security
+- The MCP server refuses a target that is not http or https, or that resolves to a private, link-local or cloud metadata address. The check runs again on where the page landed, on every crawled page and in `check_robots`. A host that does not resolve is refused, not let through. Loopback stays open for local development; `DEMBRANDT_ALLOW_PRIVATE_FETCH=1` in the server config opens the rest (#347)
+- robots.txt is fetched through the same guard, so a redirect cannot send that request to a private host (#347)
+- Hover text from a page is cut to printable ASCII before it reaches any output, and the HTML report drops CSS values that carry `url(` (#347)
+- The repository pins patched versions of hono, @hono/node-server, body-parser, ip-address, qs, brace-expansion, source-map-js and minimatch, which clears eight dependency alerts. An install resolves these itself and already gets the patched versions or newer (#348)
+
+### Removed
+- `--ai` does nothing. It is still accepted, so scripts that pass it keep running, and it prints a notice. The primary colour is elected as without it (#349)
+- `--compare` takes only a local baseline file. A baseline id is refused (#349)
+
+### Fixed
+- A sprite logo is kept as the mark it shows, not the whole sheet: `logo.dataUri` is a PNG of the rendered box (#338)
+- An input's focus state is read by focusing the field, so error-state rules and unresolved `var()` values no longer pose as focus (#335)
+- A host that does not resolve exits 2, not as a retryable timeout (#334)
+- `dom.yaml` quotes a lone `=`, so YAML 1.1 readers parse it (#336)
+- MCP `check_robots` accepts a bare domain, like the extraction tools (#333)
+
+### Added
+- `colors.occurrences[].slot` names the landmark a colour is painted in: dialog, nav, header, footer, aside, main or body (#337)
+
+### Upgrading
+Schema 1.30.0. Single-page runs drift 0 against 0.47.0 on dembrandt.com and stripe.com. `colors.semantic.primary` is unchanged on 144 of 145 labelled sites; the one that moved now matches its label. `colors.occurrences` has a row per slot, so a per-colour total is the sum over its rows.
+
+## [0.47.0] - 2026-12-10
+
+Agents read a page's structure over MCP, and runs a quarter the size.
+
+### Added
+- MCP tool `get_page_structure` returns what `--dom` writes: the page as YAML, one element per line. It takes the extraction parameters; with `pages`, `paths` or `sitemap` the structure stays the requested page's and only the tokens widen. A structure past 80,000 characters is cut at a line end, or mid-line when one line runs past half that, and returns `truncated: true` with `fullChars` (#329)
+
+### Fixed
+- A run inlines its logo's bytes once. Before, each place the same logo file appeared on the page carried another copy: a page that drew one 68 KB sprite six times wrote a 501 KB run, which now writes 138 KB. `logoInstances[]` keep their `url` (#332)
+
+### Upgrading
+Schema 1.26.0. `logoInstances[].dataUri` is gone for logos fetched from a url; no formatter, the App or a skill read it. Single-page runs drift 0 against 0.46.0 on dembrandt.com and stripe.com.
+
+## [0.46.0] - 2026-12-09
+
+Two security fixes, and crawls that merge only the site's own pages.
+
+### Fixed
+- The MCP server reads `cookieFile` only when its config sets `DEMBRANDT_MCP_ALLOW_COOKIE_FILE=1`. Before, an agent could point it at any file on the machine. A call with `cookieFile` is refused before a browser starts; `cookie` still works without the setting (#331)
+- A failed `BROWSER_CDP_ENDPOINT` connection no longer prints the endpoint's user, password, path or token. Errors show `<BROWSER_CDP_ENDPOINT>` instead (#325)
+- The MCP server connects through `BROWSER_CDP_ENDPOINT` when it is set. Before, it listed the setting and launched its own browser (#325)
+- A crawled page that redirects off the site, such as a link into a signed-in area that lands on a sign-in provider, is left out of the merged tokens and `meta.crawl.pages`. Subdomains and parent domains still count as the site. The CLI says which path it skipped (#327)
+- A crawl, from a sitemap or from a page's links, skips avif, ico, webm, txt, md, xml, json, csv, rss, atom and css files. A slug ending in .js stays in (#322)
+- Counts in the run output take the singular at one: 1 breakpoint, 1 style, +1 color (#328)
+
+### Added
+- `components.inputs.*[]` carry `types`, every input type that shares the entry's style, merged across a crawl. `specificType` is unchanged. The terminal, HTML report and DESIGN.md list them (#314)
+
+### Upgrading
+Schema 1.25.0. Single-page runs drift 0 against 0.45.1 on dembrandt.com and stripe.com. A crawl that reached an off-site page moves: dembrandt.com with `--crawl 5` scores drift 49 (threshold 10), the sign-in page's colours removed and primary unchanged. Accept once with `--compare <baseline> --approve`, or regenerate the baseline. An MCP config that passes `cookieFile` needs `DEMBRANDT_MCP_ALLOW_COOKIE_FILE=1` in its `env`.
+
+## [0.45.1] - 2026-12-07
+
+`--dom` tells you where it saved, at the end of the run.
+
+### Fixed
+- `--dom` names `output/<domain>/dom.yaml` at the end of the run with the other saved files. Before, the path printed first and scrolled away behind the results (#326)
+
+## [0.45.0] - 2026-12-06
+
+The page itself, not just its look.
+
+### Added
+- `--dom` writes `output/<domain>/dom.yaml` beside the run: the page as one element per line, in order, with links, images, icons, labels and roles. Wrappers fold away, alike siblings become one line with their count, a link that wraps a whole card says `click=card`, and the head adds viewport, colour schemes, canonical, languages and schema types. The file opens with `format: 1`; a page past 6,000 elements says `truncated: true` (#324)
+
+Runs without `--dom` do not change: drift 0 against 0.44.0.
+
+## [0.44.0] - 2026-12-03
+
+A page can no longer reach your machine or network through the files it names.
+
+### Fixed
+- Logo, favicon, PDF logo and sitemap files a public page names are fetched from public addresses only, checked on every redirect. Before, a page could point them at localhost, the local network or a cloud metadata address, and the bytes reached the output. A page on a local IP, `localhost` or a `.localhost` name may still name private hosts; an intranet page reached by name needs `DEMBRANDT_ALLOW_PRIVATE_FETCH=1` (#307)
+- The PDF logo is inlined only when the response is an image, or a generic type with an image file name, up to 2 MB. Before, any body was inlined as PNG (#307)
+- Logo bytes served without an image content type are no longer inlined (#307)
+- The session file `--save-storage-state` writes is readable by its owner only (#307)
+
+### Upgrading
+Schema 1.24.0, no field changes. dembrandt.com and stripe.com drift 0 against 0.43.0. A logo served without an image type, or from a private address named by a public page, can be missing where 0.43.0 had one.
+
+## [0.43.0] - 2026-11-28
+
+Agents get the button and the headline face a page leads with.
+
+### Fixed
+- A call to action painted with a gradient is read as filled and recorded as `backgroundImage`, instead of looking transparent and losing to the next solid button. On one measured page the primary button moves from a tier button's #853BCE at 6px to the real call to action, a gradient from #B301B3 to #381DBD at 8px. Underline strips, glows parked outside the button, gradient text and transparent gradients do not count (#313)
+- A family set on a visible h1 stays in `typography.styles` however few elements use it, instead of falling under the 2% usage floor. A hidden or off-screen h1, and large non-heading text, do not get this exemption (#313)
+- DESIGN.md gives a dark site a dark theme: surface and on-surface come from the extracted background and text, and on-surface falls back to a contrasting palette colour when the text is missing or unreadable. This applies to `--design-md` and the MCP `generate_design_md` tool (#311)
+
+### Upgrading
+Schema 1.23.0 adds `components.buttons[].states.default.backgroundImage`. dembrandt.com and stripe.com drift 0 against 0.42.0. DESIGN.md surface and on-surface change on sites whose background is not the palette's lightest colour, light sites included.
+
+## [0.42.0] - 2026-11-27
+
+Credentials stay on the site they were given for.
+
+### Fixed
+- `--header` and `--basic-auth` reach the requested site only, with or without `www`, and its `https` upgrade. 0.41.0 sent them to every host the page loaded from, and a crawl could carry them, and `--cookie`, to a page on another site. `meta.sessionWarnings` names the host when a redirect, script or crawl leaves the site (#306)
+- Animated pages no longer run both readiness waits to their 8s and 4s caps. `meta.readiness` records each wait and how it ended (#304)
+- A pasted `--key` with spaces or line breaks exits 2 before the browser starts, without echoing the value (#302)
+- Terminal output prints pills as 9999px, keeps a translucent colour's alpha and drops padded zero shadows. JSON and exports are unchanged (#303)
+- Extracted pages no longer get clipboard access (#308)
+
+### Upgrading
+Node 20 or newer. 0.38.0, 0.40.2 and 0.41.0 already failed to start on Node 18; the stated minimum now matches. Schema 1.22.0 adds `meta.readiness`. dembrandt.com and stripe.com drift 0 against 0.41.0. Service workers, popups and WebSockets no longer carry `--header`; in Firefox neither do streams, media and redirects other than the requested URL's own.
+
+## [0.41.0] - 2026-11-19
+
+The primary is the colour the main button actually shows.
+
+### Fixed
+- A button whose colour is painted on a pseudo-element now sets the primary, instead of frequent link text winning. A link or role=button of button size counts as a call to action without a button class, and a transparent button reads its `::before` or `::after` fill. On a 175-site corpus the primary moves on 9 sites, 8 of them to a colour labelled as the brand's; accuracy 101 to 102 of 141 (#300)
+- `--dark-mode` reads a theme that switches some time after the colour-scheme change, instead of reporting its light version. The dark pass waits up to 3s for the page surface to change (#300)
+
+### Upgrading
+Schema 1.21.0, no field changes. A drift baseline can move on the primary role once: dembrandt.com drifts 24 against threshold 10. `--compare <baseline> --approve` once clears it. With `--dark-mode`, a site without a dark theme takes up to 3s longer.
+
+## [0.40.2] - 2026-11-19
+
+An agent can wait on an extraction without pulling it into its context.
+
+### Changed
+- `get_job_status` returns the status only. It used to return the whole extraction once a job completed, 70 to 250 KB pulled into an agent's context on an ordinary poll. `wait_seconds` (up to 50) blocks until the job finishes, so one call replaces a polling loop. `include_result: true` returns the raw extraction as before (#298)
+
+### Fixed
+- `npm audit` in a project that installs dembrandt no longer reports a high-severity advisory: zod moves from 4.6.5 to 4.6.7 (#296)
+- A control height that is zero, negative or not a number no longer reaches the HTML report, DESIGN.md or the terminal (#293)
+
+### Upgrading
+Output contract unchanged. An MCP client that read the extraction from `get_job_status` passes `include_result: true`, or hands the `job_id` to the export tools.
+
+## [0.40.1] - 2026-11-18
+
+The first run after upgrading prints valid JSON again.
+
+### Fixed
+- 0.40.0 moves playwright-core from 1.63 to 1.64, so the first run after upgrading downloads a new Chromium. Its progress went to stdout, and that one `--json-only` or `--dtcg` run emitted invalid JSON. Install messages and progress now go to stderr (#292)
+
+### Upgrading
+Output contract unchanged.
+
+## [0.40.0] - 2026-11-18
+
+Controls carry their real size, and sprite logos render.
+
+### Added
+- Buttons and inputs carry `box`: rendered height with box-sizing, line-height, min-height and the height derived from line-height, padding and border, so a set control height is told apart from a derived one. Single-line controls only (#285)
+
+### Changed
+- A button whose padding or font size differs from another's is its own variant instead of collapsing into it, on a page and across a crawl (#285)
+
+### Fixed
+- An inline SVG logo drawn from a sprite (`<use>` pointing at a symbol elsewhere on the page) now carries that symbol in `logo.markup` and `logo.dataUri`; both rendered empty before. Thanks @gruessi (#290)
+
+### Upgrading
+Schema 1.20.0. `box` is additive. Button variant counts can rise, and a sprite-logo site reports a changed logo once in drift. Drift on dembrandt.com against 0.39.2: 0.
+
 ## [0.39.2] - 2026-10-11
 
 Radii named without the word radius match again.

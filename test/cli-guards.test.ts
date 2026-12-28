@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  apiKeyError,
   approveWarning,
   colorFormatWarning,
   guardWarnings,
   ignoredDiscoveryWarning,
   loginMultiPageWarning,
+  domMultiPageWarning,
   loginNeedsTtyError,
   saveStorageStateWarning,
   voiceNeedsOutputFile,
@@ -95,4 +97,22 @@ test('--login without a terminal is an error that names the reuse path', () => {
   assert.match(loginNeedsTtyError({ login: true }, false) ?? '', /not a TTY.*--cookie-file/);
   assert.equal(loginNeedsTtyError({ login: true }, true), null);
   assert.equal(loginNeedsTtyError({}, false), null);
+});
+
+test('a --key that cannot be sent as a header stops the run and is never echoed', () => {
+  const pasted = 'Jos tuloste kertoo\n"Synced to your account"';
+  const err = apiKeyError(pasted) ?? '';
+  assert.match(err, /--key is not an API key/);
+  assert.ok(!err.includes('Synced'), 'the value itself is not printed');
+  assert.match(apiKeyError('dmb_abc def') ?? '', /spaces, line breaks/);
+  assert.equal(apiKeyError('dmb_MzQ_0123abcdef'), null);
+  assert.equal(apiKeyError(undefined), null);
+  assert.equal(apiKeyError(''), null);
+});
+
+test('--dom warns that only the first page of a crawl, a sitemap or extra paths gets a snapshot', () => {
+  assert.match(domMultiPageWarning({ dom: true, crawl: 3 }, undefined) ?? '', /first page only/);
+  assert.match(domMultiPageWarning({ dom: true }, ['/pricing']) ?? '', /extra paths/);
+  assert.equal(domMultiPageWarning({ dom: true }, undefined), null);
+  assert.equal(domMultiPageWarning({ crawl: 3 }, undefined), null);
 });

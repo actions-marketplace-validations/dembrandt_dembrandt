@@ -19,6 +19,7 @@ export interface GuardOptions {
   html?: string | boolean;
   brandGuide?: boolean;
   login?: boolean;
+  dom?: boolean;
   saveStorageState?: string;
 }
 
@@ -71,10 +72,22 @@ export function loginMultiPageWarning(opts: GuardOptions, paths: string[] | unde
   return "! --login applies to the first page only; for a crawl, --save-storage-state then re-run with --cookie-file.";
 }
 
+export function domMultiPageWarning(opts: GuardOptions, paths: string[] | undefined): string | null {
+  if (!opts.dom) return null;
+  const multi = !!opts.crawl || !!opts.sitemap || (paths?.length ?? 0) > 0;
+  return multi ? "! --dom saves the first page only; the other pages of a crawl, a sitemap or extra paths get no snapshot." : null;
+}
+
 /** --login waits for Enter on stdin; without a terminal it can only ever time out on the sign-in page. */
 export function loginNeedsTtyError(opts: GuardOptions, stdinIsTty: boolean): string | null {
   if (!opts.login || stdinIsTty) return null;
   return "--login needs an interactive terminal: stdin is not a TTY, so nobody can press Enter and no session would be saved. Run it in a terminal once with --save-storage-state, then reuse the file with --cookie-file.";
+}
+
+/** A key that cannot travel in a header fails the sync after the whole run, and the error would print it. */
+export function apiKeyError(key: string | undefined): string | null {
+  if (!key || /^[\x21-\x7e]+$/.test(key)) return null;
+  return "--key is not an API key: it contains spaces, line breaks or non-ASCII characters. Paste only the dmb_ key from dembrandt.com/app/api-keys.";
 }
 
 /** Every applicable warning, in emit order. */
@@ -85,5 +98,6 @@ export function guardWarnings(opts: GuardOptions, paths: string[] | undefined): 
     colorFormatWarning(opts),
     saveStorageStateWarning(opts),
     loginMultiPageWarning(opts, paths),
+    domMultiPageWarning(opts, paths),
   ].filter((w): w is string => w !== null);
 }
